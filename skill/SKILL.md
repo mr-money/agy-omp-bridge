@@ -19,15 +19,15 @@ Use the `agy-omp-bridge` MCP tools to pair Antigravity **Orchestrator** (**Neon*
   - `omp_discuss` (**read-only**): Cheap reconnaissance across files, gathering context, challenging assumptions, or getting a second opinion before Neon locks the plan.
   - `omp_execute` (**read/write + bash**): Well-scoped, self-contained edits (boilerplate, unit tests, targeted refactors, mechanical migrations, fixing concrete lint/build errors).
 
-## 2. Multi-Turn Protocol (1 Task = 1 `session_id`)
+## 2. Multi-Turn Protocol (Keep Modes Separate)
 
-1. **Recon / Align (`omp_discuss`)**: Start a read-only turn to inspect the codebase or review a draft plan. Keep the returned `session_id`.
-2. **Execute (`omp_execute`)**: Reuse that same `session_id` (or start fresh for an unrelated task) with a crisp spec:
+1. **Recon / Align (`omp_discuss`)**: Start a read-only turn to inspect the codebase or review a draft plan. Reuse that `omp_discuss` `session_id` for follow-up discussion rounds until the plan is locked.
+2. **Execute (`omp_execute`)**: Start a **fresh** `omp_execute` session (do **not** pass an `omp_discuss` `session_id` — `omp` cannot refresh function-calling tool schemas across modes) and paste the locked spec:
    - Goal and exact scope
    - Allowed files to modify and off-limits areas
    - Single-shot verification command (tests/build/lint; never watch servers)
    - Leave `thinking` unset unless the task genuinely needs an override.
-3. **Review & Iterate**: Always inspect `changed_files`, `untracked_files`, `diff_stat`, and actual `git diff` / tests before accepting changes. Send concrete review fixes back to the **same `session_id`** (at most **2 fix rounds**). If it still fails after 2 rounds, escalate to Helium/Neon.
+3. **Review & Iterate**: Always inspect `changed_files`, `untracked_files`, `diff_stat`, and actual `git diff` / tests before accepting changes. Send concrete review fixes back to the **same `omp_execute` `session_id`** (at most **2 fix rounds**). If it still fails after 2 rounds, escalate to Helium/Neon.
 4. **Handoff**: Mention the `session_id` (`omp -r <session_id>`) when summarizing so the user can inspect or take over interactively in PowerShell/terminal anytime.
 
 ## 3. Long-Running & Waiting Rules

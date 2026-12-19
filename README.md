@@ -54,9 +54,9 @@ Windows 下建议在 `args` 中使用正斜杠路径（例如 `"E:/www/agy-omp-b
    > “用 `omp` 先只读看看这个项目里 XX 模块是怎么实现的，顺便挑一下我们方案的风险，别改文件。”
    - 触发 `omp_discuss`（物理只读），返回结论和 `session_id`。
 
-2. **讨论完在同一会话里直接施工**
-   > “方案定了，继续在刚才那个 `omp` 会话里把改动做了，顺便跑一下 `npm test`。”
-   - 复用同一个 `session_id` 调用 `omp_execute`，保留上下文直接修改，并仅回传本轮新增的 `changed_files` / `diff_stat`。
+2. **讨论完带着定好的方案新开施工会话**
+   > “方案定了，把结论整理成施工单新开一个 `omp_execute` 会话把改动做了，顺便跑一下 `npm test`。”
+   - 注意：`omp` 不支持跨模式刷新工具 schema，因此不要把 `omp_discuss` 的 `session_id` 直接传给 `omp_execute`（服务也会主动拦截并提示 `session_mode_mismatch`）。新开 `omp_execute` 会话后，会返回新的 `session_id` 并仅回传本轮新增的 `changed_files` / `diff_stat`。
 
 3. **审查后打回返工**
    > “先审一下 `omp` 刚才的 diff，有问题就打回原会话让它修，修不好你再接手。”
@@ -87,7 +87,7 @@ Windows 下建议在 `args` 中使用正斜杠路径（例如 `"E:/www/agy-omp-b
 
 - `cwd`：目标工作目录（必须已存在）。
 - `message`：发送给 `omp` 的提示词；内部通过临时 UTF-8 文件 `@prompt.md` 传入，避免 Windows 命令行引号与多行中文转义问题。
-- `session_id`：传入历史 `session_id` 可在 `omp_discuss` → `omp_execute` → 审查返工之间持续复用同一会话上下文。
+- `session_id`：传入同模式的历史 `session_id` 续聊（`omp_discuss` → `omp_discuss`，`omp_execute` → `omp_execute` 审查返工）；跨模式切换会被拦截并返回 `session_mode_mismatch`。
 - `thinking`：可选思考档位覆盖（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`auto`）；省略时自动沿用 `omp` 的 `default` 角色设置。
 - `wait_sec`：同步等待多少秒后返回 `status: "running"`（范围 `1–90`，默认 `60`）。
 - `max_time`：仅 `omp_execute` 使用，传给 `omp --max-time` 的硬超时上限（默认 `"10m"`）。

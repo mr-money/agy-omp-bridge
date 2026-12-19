@@ -429,6 +429,13 @@ export function startOmpJob({
   const priorJobForSession = isResume
     ? findLastJobForSession(normalizedSessionId, isManagedRunning)
     : null;
+  if (priorJobForSession && priorJobForSession.mode !== mode) {
+    const err = new Error(
+      `Cannot resume session ${normalizedSessionId} across modes (${priorJobForSession.mode} -> ${mode}) because omp does not refresh function-calling tool schemas mid-session. Start a new omp_${mode} session and include the agreed summary/spec.`
+    );
+    err.code = "session_mode_mismatch";
+    throw err;
+  }
   const priorInterrupted = Boolean(
     priorJobForSession &&
       (priorJobForSession.status === "cancelled" || priorJobForSession.interrupted)

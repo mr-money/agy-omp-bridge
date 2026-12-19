@@ -37,7 +37,7 @@ export const TOOL_DEFINITIONS = [
         },
         session_id: {
           type: "string",
-          description: "Optional session_id from a prior turn to continue the same conversation.",
+          description: "Optional session_id from a prior omp_discuss turn to continue the same read-only discussion.",
         },
         thinking: {
           type: "string",
@@ -70,7 +70,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "omp_execute",
     description:
-      "Delegate a well-scoped implementation task to the local omp CLI default role with edit/write/bash access (--auto-approve) and safety guardrails. Enforces per-workspace locking (unless use_worktree=true) and reports only incremental git diff attribution. Reuse session_id from omp_discuss or a prior omp_execute turn to continue or send review fixes.",
+      "Delegate a well-scoped implementation task to the local omp CLI default role with edit/write/bash access (--auto-approve) and safety guardrails. Enforces per-workspace locking (unless use_worktree=true) and reports only incremental git diff attribution. Reuse session_id only from a prior omp_execute turn (start a fresh omp_execute session after omp_discuss).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -86,7 +86,7 @@ export const TOOL_DEFINITIONS = [
         },
         session_id: {
           type: "string",
-          description: "Optional session_id to continue a prior discuss/execute conversation.",
+          description: "Optional session_id from a prior omp_execute turn (do NOT pass an omp_discuss session_id; omp cannot refresh tool schemas across modes).",
         },
         thinking: {
           type: "string",

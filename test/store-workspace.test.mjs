@@ -16,6 +16,7 @@ import {
   captureGitSnapshot,
   computeIncrementalDiff,
 } from "../src/workspace.mjs";
+import { startOmpJob } from "../src/omp-runner.mjs";
 
 function withTempBridgeHome(fn) {
   const prev = process.env.OMP_BRIDGE_HOME;
@@ -127,4 +128,31 @@ test("computeIncrementalDiff excludes pre-existing dirty files unless modified a
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
+});
+
+test("startOmpJob rejects resuming a discuss session in execute mode", () => {
+  withTempBridgeHome(() => {
+    saveJob({
+      jobId: "job_discuss_done",
+      sessionId: "sess-discuss-only",
+      mode: "discuss",
+      cwd: path.resolve(os.tmpdir()),
+      useWorktree: false,
+      status: "done",
+      phase: "done",
+      pid: null,
+      startedAt: "2026-01-01T00:00:03.000Z",
+    });
+
+    assert.throws(
+      () =>
+        startOmpJob({
+          mode: "execute",
+          cwd: path.resolve(os.tmpdir()),
+          sessionId: "sess-discuss-only",
+          message: "Try switching modes",
+        }),
+      (err) => err?.code === "session_mode_mismatch" && /discuss -> execute/.test(err.message)
+    );
+  });
 });
