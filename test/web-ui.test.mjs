@@ -4,7 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseJobLog, buildSessionSummaries, buildSessionDetail } from "../src/log-parser.mjs";
-import { createUiServer } from "../src/web-ui.mjs";
+import { createUiServer, startUiServer } from "../src/web-ui.mjs";
+import { PassThrough } from "node:stream";
 import { saveJob, jobPaths } from "../src/store.mjs";
 
 async function withTempBridgeHome(fn) {
@@ -159,4 +160,29 @@ test("web UI server serves HTML and session/detail APIs", async () => {
       await new Promise((resolve) => server.close(resolve));
     }
   });
+});
+
+test("startUiServer ignores EADDRINUSE safely when ignorePortInUse is true", async () => {
+  const first = createUiServer();
+  await new Promise((resolve) => first.listen(0, "127.0.0.1", resolve));
+  const { port } = first.address();
+  const logStream = new PassThrough();
+  let logged = "";
+  logStream.on("data", (c) => { logged += c.toString("utf8"); });
+
+  const second = startUiServer({
+    port,
+    host: "127.0.0.1",
+    logStream,
+    ignorePortInUse: true,
+    unref: true,
+  });
+
+  await new Promise((r) => setTimeout(r, 80));
+  try {
+    assert.match(logged, /already in use/);
+  } finally {
+    second.close();
+    await new Promise((resolve) => first.close(resolve));
+  }
 });

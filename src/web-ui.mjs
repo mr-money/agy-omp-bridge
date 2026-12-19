@@ -90,15 +90,32 @@ export function createUiServer({ indexPath = PUBLIC_INDEX_PATH } = {}) {
 export function startUiServer({
   port = Number(process.env.OMP_BRIDGE_UI_PORT) || 4317,
   host = "127.0.0.1",
+  logStream = process.stdout,
+  ignorePortInUse = false,
+  unref = false,
 } = {}) {
   const server = createUiServer();
+  server.on("error", (err) => {
+    if (ignorePortInUse && err?.code === "EADDRINUSE") {
+      logStream?.write?.(
+        `[agy-omp-bridge] Web UI port ${port} already in use; reusing existing UI instance.\n`
+      );
+      return;
+    }
+    logStream?.write?.(
+      `[agy-omp-bridge] Web UI error: ${err?.message || String(err)}\n`
+    );
+  });
   server.listen(port, host, () => {
     const addr = server.address();
     const actualPort = typeof addr === "object" && addr ? addr.port : port;
-    process.stdout.write(
-      `agy-omp-bridge Web UI listening at http://${host}:${actualPort}\n` +
-        `Reading jobs from: ${getBridgeHome()}\n`
+    logStream?.write?.(
+      `[agy-omp-bridge] Web UI listening at http://${host}:${actualPort}\n` +
+        `[agy-omp-bridge] Reading jobs from: ${getBridgeHome()}\n`
     );
   });
+  if (unref) {
+    server.unref();
+  }
   return server;
 }
