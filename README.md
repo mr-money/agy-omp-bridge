@@ -46,6 +46,33 @@ Windows 下建议在 `args` 中使用正斜杠路径（例如 `"E:/www/agy-omp-b
 
 将 `skill/SKILL.md` 复制到 `~/.gemini/config/skills/agy-omp-bridge/SKILL.md`，帮助 Antigravity 正确判断何时调用 `omp_discuss` 与 `omp_execute`、如何复用 `session_id`，以及如何避免无效轮询和同目录并发改动。
 
+## 日常用法
+
+配置好 MCP 和配套 Skill 后，平时不需要记工具名，直接用自然语言对 Antigravity 说即可：
+
+1. **只读侦察 / 给第二意见（不改文件）**
+   > “用 `omp` 先只读看看这个项目里 XX 模块是怎么实现的，顺便挑一下我们方案的风险，别改文件。”
+   - 触发 `omp_discuss`（物理只读），返回结论和 `session_id`。
+
+2. **讨论完在同一会话里直接施工**
+   > “方案定了，继续在刚才那个 `omp` 会话里把改动做了，顺便跑一下 `npm test`。”
+   - 复用同一个 `session_id` 调用 `omp_execute`，保留上下文直接修改，并仅回传本轮新增的 `changed_files` / `diff_stat`。
+
+3. **审查后打回返工**
+   > “先审一下 `omp` 刚才的 diff，有问题就打回原会话让它修，修不好你再接手。”
+   - 同会话返工最多建议 2 轮；仍未解决再升级回 Antigravity 内部执行器（如 Helium）或规划者（如 Neon）收尾。
+
+4. **并行或高风险改动（隔离主目录）**
+   > “开个 worktree 让 `omp` 单独去做 XX 重构，别碰我现在主目录。”
+   - 传入 `use_worktree: true`，在独立工作树中完成改动后再审查合回。
+
+### 实用技巧
+
+- **随时亲自接管**：每次返回都会带 `session_id`，可在终端直接执行 `omp -r <session_id>` 进入该会话查看完整过程或继续对话。
+- **遇到长思考**：`omp_discuss` / `omp_execute` 默认等待 `60s`，超时会返回 `status: "running"` 与 `job_id`；可用 `omp_wait` 续等（配套 Skill 约束最多自动等 2 次，约 3 分钟）或用 `omp_cancel` 终止。
+- **换模型零配置**：修改 `omp` 的 `default` 角色模型后，无需改配置或重启 MCP，下一轮调用直接生效。
+- **避免抢改同目录**：`omp_execute` 未启用 `use_worktree: true` 时，请等该任务结束后再修改同一仓库文件。
+
 ## MCP 工具列表
 
 | 工具 | 只读 | 说明 |
