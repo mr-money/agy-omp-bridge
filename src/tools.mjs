@@ -1,0 +1,324 @@
+import { listJobs } from "./store.mjs";
+import {
+  startOmpJob,
+  waitForJob,
+  cancelJob,
+  isManagedRunning,
+} from "./omp-runner.mjs";
+
+const THINKING_LEVELS = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "auto",
+];
+
+export const TOOL_DEFINITIONS = [
+  {
+    name: "omp_discuss",
+    description:
+      "Start or continue a read-only discussion / code reconnaissance turn with the local omp CLI default role. Physically restricted to read-only tools (read, grep, glob, find). Never edits files or runs shell commands. Waits up to wait_sec (default 60s) and returns status=running with job_id if still thinking.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["cwd", "message"],
+      properties: {
+        cwd: {
+          type: "string",
+          description: "Target repository or working directory path.",
+        },
+        message: {
+          type: "string",
+          description: "Question, analysis prompt, or follow-up message.",
+        },
+        session_id: {
+          type: "string",
+          description: "Optional session_id from a prior turn to continue the same conversation.",
+        },
+        thinking: {
+          type: "string",
+          enum: THINKING_LEVELS,
+          description: "Optional thinking level override. Omit to use omp default role setting.",
+        },
+        wait_sec: {
+          type: "number",
+          minimum: 1,
+          maximum: 90,
+          default: 60,
+          description: "Max seconds to wait before returning status=running (1-90, default 60).",
+        },
+        max_reply_chars: {
+          type: "number",
+          minimum: 200,
+          maximum: 12000,
+          default: 4000,
+          description: "Max reply characters returned to caller (200-12000, default 4000).",
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "omp_execute",
+    description:
+      "Delegate a well-scoped implementation task to the local omp CLI default role with edit/write/bash access (--auto-approve) and safety guardrails. Enforces per-workspace locking (unless use_worktree=true) and reports only incremental git diff attribution. Reuse session_id from omp_discuss or a prior omp_execute turn to continue or send review fixes.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["cwd", "message"],
+      properties: {
+        cwd: {
+          type: "string",
+          description: "Target repository or working directory path.",
+        },
+        message: {
+          type: "string",
+          description: "Concrete task specification, allowed files, verification command, or review feedback.",
+        },
+        session_id: {
+          type: "string",
+          description: "Optional session_id to continue a prior discuss/execute conversation.",
+        },
+        thinking: {
+          type: "string",
+          enum: THINKING_LEVELS,
+          description: "Optional thinking level override. Omit to use omp default role setting.",
+        },
+        use_worktree: {
+          type: "boolean",
+          default: false,
+          description: "If true, runs inside a detached git worktree under OMP_BRIDGE_HOME/worktrees/ for isolated parallel execution.",
+        },
+        wait_sec: {
+          type: "number",
+          minimum: 1,
+          maximum: 90,
+          default: 60,
+          description: "Max seconds to wait before returning status=running (1-90, default 60).",
+        },
+        max_time: {
+          type: "string",
+          default: "10m",
+          description: "Hard wall-clock limit passed to omp --max-time (default 10m).",
+        },
+        max_reply_chars: {
+          type: "number",
+          minimum: 200,
+          maximum: 12000,
+          default: 4000,
+          description: "Max reply characters returned to caller (200-12000, default 4000).",
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "omp_wait",
+    description:
+      "Wait up to wait_sec (max 90s) for a running omp_discuss or omp_execute job and return its final result or live heartbeat/log tail.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["job_id"],
+      properties: {
+        job_id: {
+          type: "string",
+          description: "The job_id returned when omp_discuss or omp_execute returned status=running.",
+        },
+        wait_sec: {
+          type: "number",
+          minimum: 1,
+          maximum: 90,
+          default: 60,
+          description: "Max seconds to wait (1-90, default 60).",
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "omp_cancel",
+    description:
+      "Terminate a running omp job and its entire child process tree (taskkill /T /F on Windows). Marks the session as interrupted.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["job_id"],
+      properties: {
+        job_id: {
+          type: "string",
+          description: "The job_id of the running job to cancel.",
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "omp_sessions",
+    description:
+      "List recent and running omp bridge jobs/sessions, optionally filtered by cwd, including session_id so callers can resume or users can run `omp -r <session_id>` interactively.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        cwd: {
+          type: "string",
+          description: "Optional directory path filter.",
+        },
+        limit: {
+          type: "number",
+          minimum: 1,
+          maximum: 100,
+          default: 20,
+          description: "Max number of jobs to return (default 20).",
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+];
+
+function validateOptionalThinking(thinking) {
+  if (thinking === undefined || thinking === null || thinking === "") return undefined;
+  if (typeof thinking !== "string" || !THINKING_LEVELS.includes(thinking)) {
+    throw new Error(`Invalid thinking level: ${String(thinking)}. Expected one of: ${THINKING_LEVELS.join(", ")}`);
+  }
+  return thinking;
+}
+
+function asTextResult(payload, isError = false) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+    isError,
+  };
+}
+
+export async function callTool(name, args = {}, { onProgress } = {}) {
+  const input = args && typeof args === "object" ? args : {};
+
+  try {
+    switch (name) {
+      case "omp_discuss": {
+        const job = startOmpJob({
+          mode: "discuss",
+          cwd: input.cwd,
+          message: input.message,
+          sessionId: input.session_id,
+          thinking: validateOptionalThinking(input.thinking),
+          useWorktree: false,
+          maxReplyChars: input.max_reply_chars,
+        });
+        const result = await waitForJob(job.jobId, {
+          waitSec: input.wait_sec ?? 60,
+          onProgress,
+        });
+        return asTextResult(result, result.status === "error");
+      }
+
+      case "omp_execute": {
+        const job = startOmpJob({
+          mode: "execute",
+          cwd: input.cwd,
+          message: input.message,
+          sessionId: input.session_id,
+          thinking: validateOptionalThinking(input.thinking),
+          useWorktree: Boolean(input.use_worktree),
+          maxTime: typeof input.max_time === "string" && input.max_time.trim() ? input.max_time.trim() : "10m",
+          maxReplyChars: input.max_reply_chars,
+        });
+        const result = await waitForJob(job.jobId, {
+          waitSec: input.wait_sec ?? 60,
+          onProgress,
+        });
+        return asTextResult(result, result.status === "error");
+      }
+
+      case "omp_wait": {
+        if (typeof input.job_id !== "string" || !input.job_id.trim()) {
+          throw new Error("job_id is required.");
+        }
+        const result = await waitForJob(input.job_id.trim(), {
+          waitSec: input.wait_sec ?? 60,
+          onProgress,
+        });
+        return asTextResult(result, result.status === "error");
+      }
+
+      case "omp_cancel": {
+        if (typeof input.job_id !== "string" || !input.job_id.trim()) {
+          throw new Error("job_id is required.");
+        }
+        const result = cancelJob(input.job_id.trim());
+        return asTextResult(result, false);
+      }
+
+      case "omp_sessions": {
+        const jobs = listJobs(
+          {
+            cwd: typeof input.cwd === "string" && input.cwd.trim() ? input.cwd.trim() : undefined,
+            limit: input.limit ?? 20,
+          },
+          isManagedRunning
+        );
+        const summary = jobs.map((j) => ({
+          job_id: j.jobId,
+          session_id: j.sessionId,
+          mode: j.mode,
+          status: j.status,
+          phase: j.phase,
+          cwd: j.effectiveCwd || j.cwd,
+          use_worktree: Boolean(j.useWorktree),
+          model: j.model || null,
+          provider: j.provider || null,
+          started_at: j.startedAt,
+          ended_at: j.endedAt || null,
+          elapsed_sec: j.elapsedSec ?? null,
+          interrupted: Boolean(j.interrupted),
+          resume_hint: `omp -r ${j.sessionId}`,
+        }));
+        return asTextResult({ count: summary.length, jobs: summary }, false);
+      }
+
+      default:
+        return asTextResult({ error: `Unknown tool: ${String(name)}` }, true);
+    }
+  } catch (err) {
+    return asTextResult(
+      {
+        error: err?.message || String(err),
+        code: err?.code || "tool_error",
+        ...(err?.jobId ? { job_id: err.jobId } : {}),
+      },
+      true
+    );
+  }
+}

@@ -1,0 +1,43 @@
+---
+name: omp-bridge
+description: >-
+  Collaborate with the local omp CLI default model via the omp-bridge MCP server
+  alongside Antigravity Orchestrator (Neon + Helium). Use when delegating read-only
+  code reconnaissance, second-opinion plan discussions, or well-scoped implementation
+  tasks to local omp, or when continuing/reviewing an existing omp session.
+---
+
+# omp-bridge Collaboration Guide
+
+Use the `omp-bridge` MCP tools to pair Antigravity **Orchestrator** (**Neon** planner/reviewer + **Helium** internal executor) with the user's local **`omp` `default` role** (never hardcode or assume a specific model name — omit `--model` and let `omp` use whatever `default` points to).
+
+## 1. Role Split
+
+- **Neon (Planner / Reviewer)**: Architecture, risk decisions, concrete task specs, reviewing `changed_files` / `git diff`, deciding when to iterate vs. escalate.
+- **Helium (Internal Executor)**: Routine in-IDE edits, browser/UI checks, integrating results, taking over when an `omp` task stalls or fails review twice.
+- **`omp` (`default` role)**:
+  - `omp_discuss` (**read-only**): Cheap reconnaissance across files, gathering context, challenging assumptions, or getting a second opinion before Neon locks the plan.
+  - `omp_execute` (**read/write + bash**): Well-scoped, self-contained edits (boilerplate, unit tests, targeted refactors, mechanical migrations, fixing concrete lint/build errors).
+
+## 2. Multi-Turn Protocol (1 Task = 1 `session_id`)
+
+1. **Recon / Align (`omp_discuss`)**: Start a read-only turn to inspect the codebase or review a draft plan. Keep the returned `session_id`.
+2. **Execute (`omp_execute`)**: Reuse that same `session_id` (or start fresh for an unrelated task) with a crisp spec:
+   - Goal and exact scope
+   - Allowed files to modify and off-limits areas
+   - Single-shot verification command (tests/build/lint; never watch servers)
+   - Leave `thinking` unset unless the task genuinely needs an override.
+3. **Review & Iterate**: Always inspect `changed_files`, `untracked_files`, `diff_stat`, and actual `git diff` / tests before accepting changes. Send concrete review fixes back to the **same `session_id`** (at most **2 fix rounds**). If it still fails after 2 rounds, escalate to Helium/Neon.
+4. **Handoff**: Mention the `session_id` (`omp -r <session_id>`) when summarizing so the user can inspect or take over interactively in PowerShell/terminal anytime.
+
+## 3. Long-Running & Waiting Rules
+
+- Both `omp_discuss` and `omp_execute` wait up to `wait_sec` (default `60s`, max `90s`) and return `status: "running"` with `job_id`, `phase`, `last_activity_sec_ago`, and `log_tail` when the worker is still thinking/running.
+- If `status === "running"`, call `omp_wait(job_id, wait_sec=60)` **at most twice** in a turn (~3 minutes total). If still running, stop polling and report `job_id`, `session_id`, `elapsed_sec`, `phase`, and `log_path` to the user (or use `omp_cancel(job_id)` if clearly stuck).
+- If a prior turn on a session was cancelled/interrupted and resuming fails, start a new session with a short recap (or tell the user they can recover with `omp --restore`).
+
+## 4. Concurrency & Safety Rules
+
+- **Do not edit files in the same repository while `omp_execute` is running** unless it was launched with `use_worktree: true`.
+- Prefer `use_worktree: true` for parallel or risky edits; remember to review and cherry-pick/apply changes from the reported worktree path back to the main repo.
+- Never ask `omp_execute` to run `git push`, `git reset --hard`, modify files outside `cwd`, or start long-running dev/watch servers.

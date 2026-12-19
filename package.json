@@ -1,0 +1,24 @@
+{
+  "name": "agy-omp-bridge",
+  "version": "0.1.0",
+  "description": "Local zero-dependency Node.js MCP server bridging Antigravity (Neon/Helium Orchestrator) with local omp CLI default role.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "agy-omp-bridge": "./bin/agy-omp-bridge.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/agy-omp-bridge.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "skill",
+    "README.md",
+    "LICENSE"
+  ]
+}

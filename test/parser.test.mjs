@@ -1,0 +1,153 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  createParserState,
+  parseOmpJsonLine,
+  buildOmpArgs,
+} from "../src/omp-runner.mjs";
+
+test("parseOmpJsonLine extracts session, metadata, and text without thinking leakage", () => {
+  const state = createParserState();
+
+  parseOmpJsonLine("not json at all", state);
+  parseOmpJsonLine(
+    JSON.stringify({ type: "session", id: "11111111-2222-3333-4444-555555555555" }),
+    state
+  );
+  parseOmpJsonLine(
+    JSON.stringify({
+      type: "message_start",
+      message: { role: "assistant", model: "my-default-model", provider: "my-provider" },
+    }),
+    state
+  );
+  parseOmpJsonLine(
+    JSON.stringify({
+      type: "message_update",
+      assistantMessageEvent: { type: "thinking_delta" },
+    }),
+    state
+  );
+  assert.equal(state.phase, "thinking");
+
+  parseOmpJsonLine(
+    JSON.stringify({
+      type: "tool_execution_start",
+      toolName: "read",
+    }),
+    state
+  );
+  assert.equal(state.phase, "tool:read");
+  assert.deepEqual(state.toolsUsed, ["read"]);
+
+  parseOmpJsonLine(
+    JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        stopReason: "stop",
+        model: "my-default-model",
+        provider: "my-provider",
+        content: [
+          { type: "thinking", thinking: "SECRET_INTERNAL_THOUGHT" },
+          { type: "text", text: "Final concise answer." },
+        ],
+      },
+    }),
+    state
+  );
+  parseOmpJsonLine(
+    JSON.stringify({
+      type: "turn_end",
+      message: {
+        role: "assistant",
+        stopReason: "stop",
+        content: [
+          { type: "thinking", thinking: "SECRET_INTERNAL_THOUGHT" },
+          { type: "text", text: "Final concise answer." },
+        ],
+      },
+    }),
+    state
+  );
+
+  assert.equal(state.sessionId, "11111111-2222-3333-4444-555555555555");
+  assert.equal(state.model, "my-default-model");
+  assert.equal(state.provider, "my-provider");
+  assert.equal(state.stopReason, "stop");
+  assert.equal(state.lastAssistantText, "Final concise answer.");
+  assert.equal(state.lastAssistantText.includes("SECRET_INTERNAL_THOUGHT"), false);
+});
+
+test("parseOmpJsonLine falls back to agent_end assistant messages", () => {
+  const state = createParserState();
+  parseOmpJsonLine(
+    JSON.stringify({
+      type: "agent_end",
+      messages: [
+        { role: "user", content: [{ type: "text", text: "hi" }] },
+        {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "hidden" },
+            { type: "text", text: "Fallback answer" },
+          ],
+        },
+      ],
+    }),
+    state
+  );
+  assert.equal(state.phase, "finishing");
+  assert.equal(state.lastAssistantText, "Fallback answer");
+});
+
+test("buildOmpArgs never passes --model and enforces read-only vs execute flags", () => {
+  const discussArgs = buildOmpArgs({
+    mode: "discuss",
+    effectiveCwd: "E:/repo",
+    sessionId: "abc-123",
+    isResume: false,
+    promptPath: "C:/tmp/p.md",
+  });
+  assert.equal(discussArgs.includes("--model"), false);
+  assert.equal(discussArgs.includes("--thinking"), false);
+  assert.equal(discussArgs.includes("--offline"), true);
+  assert.equal(discussArgs.includes("--no-rules"), true);
+  assert.equal(discussArgs.includes("--auto-approve"), false);
+  assert.deepEqual(
+    discussArgs.slice(discussArgs.indexOf("--tools"), discussArgs.indexOf("--tools") + 2),
+    ["--tools", "read,grep,glob,find"]
+  );
+  assert.deepEqual(
+    discussArgs.slice(discussArgs.indexOf("--session-id"), discussArgs.indexOf("--session-id") + 2),
+    ["--session-id", "abc-123"]
+  );
+
+  const execArgs = buildOmpArgs({
+    mode: "execute",
+    effectiveCwd: "E:/repo",
+    sessionId: "abc-123",
+    isResume: true,
+    thinking: "high",
+    maxTime: "5m",
+    promptPath: "C:/tmp/p2.md",
+  });
+  assert.equal(execArgs.includes("--model"), false);
+  assert.deepEqual(
+    execArgs.slice(execArgs.indexOf("-r"), execArgs.indexOf("-r") + 2),
+    ["-r", "abc-123"]
+  );
+  assert.deepEqual(
+    execArgs.slice(execArgs.indexOf("--thinking"), execArgs.indexOf("--thinking") + 2),
+    ["--thinking", "high"]
+  );
+  assert.equal(execArgs.includes("--auto-approve"), true);
+  assert.deepEqual(
+    execArgs.slice(execArgs.indexOf("--max-time"), execArgs.indexOf("--max-time") + 2),
+    ["--max-time", "5m"]
+  );
+  assert.deepEqual(
+    execArgs.slice(execArgs.indexOf("--tools"), execArgs.indexOf("--tools") + 2),
+    ["--tools", "read,edit,write,bash,grep,glob"]
+  );
+});
