@@ -1,30 +1,30 @@
 # agy-omp-bridge
 
-Zero-dependency Node.js MCP server that bridges **Antigravity** (e.g. Orchestrator pairing Neon + Helium) with your local **`omp` CLI `default` role** for multi-turn plan discussions and delegated coding tasks.
+零运行时依赖的 Node.js MCP 服务，用于在 **Antigravity**（如 Neon + Helium 的 Orchestrator 模式）与本地 **`omp` CLI 的 `default` 角色**之间建立桥梁，支持多轮方案讨论与任务委派执行。
 
-It never hardcodes a model name (`--model` is never passed), so whatever model you configure as `default` in `omp` is used automatically.
+本服务**从不写死模型名**（调用时不会传 `--model`），因此会自动跟随你在 `omp` 中配置的 `default` 角色模型。
 
-## Architecture
+## 架构分工
 
-| Role | Where it runs | Responsibility |
+| 角色 | 运行位置 | 职责 |
 | :--- | :--- | :--- |
-| **Planner / Reviewer** | Antigravity (e.g. Neon) | Plans, reviews incremental `git diff`, directs follow-up turns |
-| **Internal Executor** | Antigravity (e.g. Helium) | Local IDE work, tests, UI checks, fallback after 2 failed review rounds |
-| **External Worker** | Local `omp` CLI (`default` role) | Read-only reconnaissance/discussion (`omp_discuss`) and scoped execution (`omp_execute`) |
+| **规划 / 审查（Planner / Reviewer）** | Antigravity（如 Neon） | 制定方案、审查增量 `git diff`、指挥后续返工与收敛 |
+| **内部执行（Internal Executor）** | Antigravity（如 Helium） | IDE 内常规改动、测试、UI 验证，以及 `omp` 返工 2 轮仍失败时的兜底接管 |
+| **外部执行（External Worker）** | 本地 `omp` CLI（`default` 角色） | 只读代码勘察与方案讨论（`omp_discuss`），以及边界明确的施工任务（`omp_execute`） |
 
-All `omp` invocations run in isolated headless mode (`--mode json --no-rules --no-lsp --no-extensions --no-title --offline`) with `stdin` set to `ignore` (so `omp -p` never hangs waiting for EOF), `stdout`/`stderr` fully captured to per-job log files (never polluting MCP stdio), and atomic per-job state persistence under `~/.omp/mcp-bridge/`.
+所有 `omp` 调用均以隔离的无头模式运行（`--mode json --no-rules --no-lsp --no-extensions --no-title --offline`），并将 `stdin` 设为 `ignore`（防止 `omp -p` 挂起等待 EOF）、`stdout`/`stderr` 完整重定向到单任务日志文件（绝不污染 MCP stdio 通道），同时在 `~/.omp/mcp-bridge/` 下进行单任务单文件的原子持久化。
 
-## Prerequisites
+## 环境要求
 
 - **Node.js** `>= 20`
-- **omp CLI** installed and authenticated (configured with your desired `default` model)
-- **git** (optional, required for incremental diff attribution and `use_worktree: true`)
+- **omp CLI**：已安装并完成鉴权（配置好你日常使用的 `default` 模型）
+- **git**（可选；增量 diff 归因与 `use_worktree: true` 功能依赖 git）
 
-## Setup
+## 安装与配置
 
-### 1. Register MCP server
+### 1. 注册 MCP 服务
 
-Add `omp-bridge` to your Antigravity `mcp_config.json` (typically `~/.gemini/config/mcp_config.json`):
+在 Antigravity 的 `mcp_config.json`（通常位于 `~/.gemini/config/mcp_config.json`）中添加 `omp-bridge`：
 
 ```json
 {
@@ -40,52 +40,52 @@ Add `omp-bridge` to your Antigravity `mcp_config.json` (typically `~/.gemini/con
 }
 ```
 
-On Windows, use forward slashes in `args` (e.g. `"E:/www/agy-omp-bridge/bin/agy-omp-bridge.mjs"`).
+Windows 下建议在 `args` 中使用正斜杠路径（例如 `"E:/www/agy-omp-bridge/bin/agy-omp-bridge.mjs"`）。
 
-### 2. Install companion Skill (optional, recommended)
+### 2. 安装配套 Skill（可选，推荐）
 
-Copy `skill/SKILL.md` to `~/.gemini/config/skills/omp-bridge/SKILL.md` so Antigravity knows when to use `omp_discuss` vs `omp_execute`, how to reuse `session_id`, and how to avoid polling loops or concurrent edits.
+将 `skill/SKILL.md` 复制到 `~/.gemini/config/skills/omp-bridge/SKILL.md`，帮助 Antigravity 正确判断何时调用 `omp_discuss` 与 `omp_execute`、如何复用 `session_id`，以及如何避免无效轮询和同目录并发改动。
 
-## MCP Tools
+## MCP 工具列表
 
-| Tool | Read-Only | Purpose |
+| 工具 | 只读 | 说明 |
 | :--- | :---: | :--- |
-| `omp_discuss` | Yes | Start or resume a read-only turn (`read,grep,glob,find` only) for code recon or plan critique. |
-| `omp_execute` | No | Start or resume a coding turn (`read,edit,write,bash,grep,glob`, `--auto-approve`) with guardrails, workspace lock, and incremental diff attribution. Supports `use_worktree: true`. |
-| `omp_wait` | Yes | Wait up to `wait_sec` (1–90s) for a `running` job, returning final result or heartbeat/log tail. Emits `notifications/progress` every 15s when `progressToken` is provided. |
-| `omp_cancel` | No | Kill a running job's full process tree (`taskkill /PID <pid> /T /F` on Windows) and mark the session interrupted. |
-| `omp_sessions` | Yes | List recent/active bridge jobs and `session_id`s (users can also run `omp -r <session_id>` interactively). |
+| `omp_discuss` | 是 | 启动或继续一轮只读对话（仅挂载 `read,grep,glob,find`），用于代码勘察、方案讨论与第二意见，绝不改文件或执行 shell 命令。 |
+| `omp_execute` | 否 | 启动或继续一轮施工任务（挂载 `read,edit,write,bash,grep,glob` 与 `--auto-approve`），内置安全护栏、工作区互斥锁与增量 diff 归因，支持 `use_worktree: true`。 |
+| `omp_wait` | 是 | 等待处于 `running` 状态的任务（单次最长 `1–90s`），返回最终结果或实时心跳/日志尾部；若请求携带 `progressToken`，每 `15s` 发送一次 `notifications/progress`。 |
+| `omp_cancel` | 否 | 终止运行中的任务及其整棵子进程树（Windows 下使用 `taskkill /PID <pid> /T /F`），并将对应会话标记为 `interrupted`。 |
+| `omp_sessions` | 是 | 列出最近与运行中的任务及 `session_id`（用户也可以直接在终端执行 `omp -r <session_id>` 接管查看）。 |
 
-### Key Parameters
+### 关键参数
 
-- `cwd`: Target working directory (must exist).
-- `message`: Prompt sent to `omp` via temporary UTF-8 `@prompt.md` file (safe for multiline text and Unicode on Windows).
-- `session_id`: Reuse to continue a conversation across `omp_discuss` → `omp_execute` → review-fix turns.
-- `thinking`: Optional override (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`). Omit to inherit `omp`'s `default` role setting.
-- `wait_sec`: Max seconds to wait synchronously before returning `status: "running"` (1–90, default `60`).
-- `max_time`: Hard wall-clock limit passed to `omp --max-time` for `omp_execute` (default `"10m"`).
-- `max_reply_chars`: Truncates returned assistant reply (200–12000, default `4000`) while keeping full output on disk.
-- `use_worktree`: For `omp_execute`, runs inside a detached git worktree under `<OMP_BRIDGE_HOME>/worktrees/<job_id>`.
+- `cwd`：目标工作目录（必须已存在）。
+- `message`：发送给 `omp` 的提示词；内部通过临时 UTF-8 文件 `@prompt.md` 传入，避免 Windows 命令行引号与多行中文转义问题。
+- `session_id`：传入历史 `session_id` 可在 `omp_discuss` → `omp_execute` → 审查返工之间持续复用同一会话上下文。
+- `thinking`：可选思考档位覆盖（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`auto`）；省略时自动沿用 `omp` 的 `default` 角色设置。
+- `wait_sec`：同步等待多少秒后返回 `status: "running"`（范围 `1–90`，默认 `60`）。
+- `max_time`：仅 `omp_execute` 使用，传给 `omp --max-time` 的硬超时上限（默认 `"10m"`）。
+- `max_reply_chars`：限制返回给调用方的回复长度（范围 `200–12000`，默认 `4000`），完整输出保留在日志文件中。
+- `use_worktree`：仅 `omp_execute` 使用；设为 `true` 时会在 `<OMP_BRIDGE_HOME>/worktrees/<job_id>` 下创建独立 detached git worktree 执行。
 
-## Environment Variables
+## 环境变量
 
-- `OMP_BIN`: Override path to the `omp` executable (defaults to `omp` on `PATH`, with Windows fallback to `~/.bun/bin/omp.exe`).
-- `OMP_BRIDGE_HOME`: Override state/log/worktree directory (defaults to `~/.omp/mcp-bridge`).
+- `OMP_BIN`：自定义 `omp` 可执行文件路径（默认从 `PATH` 查找，Windows 下优先选择 `.exe` 并回退到 `~/.bun/bin/omp.exe`）。
+- `OMP_BRIDGE_HOME`：自定义状态、日志与 worktree 存放目录（默认 `~/.omp/mcp-bridge`）。
 
-## Safety & Design Notes
+## 安全与设计要点
 
-- **No model lock-in**: `--model` is never passed; `--offline` keeps auxiliary services inside your active default provider.
-- **No thinking leakage**: Only `type: "text"` blocks from `omp --mode json` assistant messages are returned to the caller.
-- **Incremental diff attribution**: Before `omp_execute` starts, dirty/untracked files are snapshotted (`status` + `size`/`sha1`). On completion, only files created, modified, or removed during the run are reported in `changed_files`.
-- **Single-flight locking**: Rejects concurrent turns on the same `session_id` (`session_busy`) and concurrent in-place `omp_execute` runs on the same repository (`workspace_busy`).
-- **Process-tree cleanup**: On cancellation or MCP server shutdown, spawned process trees are terminated cleanly so Windows child processes are not orphaned.
+- **不绑定特定模型**：从不传 `--model`；通过 `--offline` 将辅助服务限制在当前激活的默认 provider 内。
+- **不泄漏 thinking 块**：解析 `omp --mode json` 事件流时，仅提取助手消息中 `type: "text"` 的正文返回给上层。
+- **增量 diff 归因**：`omp_execute` 启动前会记录当前脏文件/未跟踪文件快照（`status` + `size`/`sha1`），结束后仅在 `changed_files` 中汇报本轮新增、修改或删除的文件。
+- **单飞互斥锁**：禁止对同一 `session_id` 并发发送请求（`session_busy`），也禁止在同一仓库并发原地执行多个 `omp_execute`（`workspace_busy`）。
+- **进程树清理**：取消任务或 MCP 服务退出时清理整棵子进程树，避免 Windows 下残留僵尸子进程。
 
-## Tests
+## 运行测试
 
 ```bash
 npm test
 ```
 
-## License
+## 开源协议
 
 MIT
