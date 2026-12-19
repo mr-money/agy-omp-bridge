@@ -61,7 +61,25 @@ export function saveJob(job) {
   const { json } = jobPaths(job.jobId);
   const tmpPath = `${json}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(job, null, 2), "utf8");
-  fs.renameSync(tmpPath, json);
+  const maxAttempts = 4;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      fs.renameSync(tmpPath, json);
+      return job;
+    } catch (err) {
+      const retryable = err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES";
+      if (retryable && attempt < maxAttempts) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * attempt);
+        continue;
+      }
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // Ignore cleanup errors.
+      }
+      throw err;
+    }
+  }
   return job;
 }
 
@@ -94,7 +112,7 @@ export function loadJob(jobId, isManagedRunning = () => false) {
   return reconcileJob(job, isManagedRunning);
 }
 
-export function listJobs({ cwd, limit = 20 } = {}, isManagedRunning = () => false) {
+export function listJobs({ cwd, sessionId, limit = 20 } = {}, isManagedRunning = () => false) {
   ensureDirs();
   const jobsDir = getJobsDir();
   const cwdKey = cwd ? normalizePathKey(cwd) : null;
@@ -104,6 +122,7 @@ export function listJobs({ cwd, limit = 20 } = {}, isManagedRunning = () => fals
     try {
       const raw = fs.readFileSync(path.join(jobsDir, file), "utf8");
       const job = reconcileJob(JSON.parse(raw), isManagedRunning);
+      if (sessionId && job.sessionId !== sessionId) continue;
       if (cwdKey) {
         const matchCwd = normalizePathKey(job.cwd) === cwdKey;
         const matchRoot = job.gitRoot && normalizePathKey(job.gitRoot) === cwdKey;
@@ -115,20 +134,21 @@ export function listJobs({ cwd, limit = 20 } = {}, isManagedRunning = () => fals
     }
   }
   jobs.sort((a, b) => (b.startedAt || "").localeCompare(a.startedAt || ""));
-  const cap = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 200) : 20;
+  if (limit === Infinity || limit === 0) return jobs;
+  const cap = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 500) : 20;
   return jobs.slice(0, cap);
 }
 
 export function findActiveJobForSession(sessionId, isManagedRunning = () => false) {
   if (!sessionId) return null;
-  const jobs = listJobs({ limit: 200 }, isManagedRunning);
-  return jobs.find((j) => j.sessionId === sessionId && j.status === "running") || null;
+  const jobs = listJobs({ sessionId, limit: Infinity }, isManagedRunning);
+  return jobs.find((j) => j.status === "running") || null;
 }
 
 export function findActiveExecuteJobForCwd(cwd, gitRoot, isManagedRunning = () => false) {
   const cwdKey = normalizePathKey(cwd);
   const rootKey = gitRoot ? normalizePathKey(gitRoot) : null;
-  const jobs = listJobs({ limit: 200 }, isManagedRunning);
+  const jobs = listJobs({ limit: Infinity }, isManagedRunning);
   return (
     jobs.find((j) => {
       if (j.status !== "running" || j.mode !== "execute" || j.useWorktree) return false;
@@ -143,6 +163,6 @@ export function findActiveExecuteJobForCwd(cwd, gitRoot, isManagedRunning = () =
 
 export function findLastJobForSession(sessionId, isManagedRunning = () => false) {
   if (!sessionId) return null;
-  const jobs = listJobs({ limit: 200 }, isManagedRunning);
-  return jobs.find((j) => j.sessionId === sessionId) || null;
+  const jobs = listJobs({ sessionId, limit: Infinity }, isManagedRunning);
+  return jobs[0] || null;
 }

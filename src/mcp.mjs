@@ -150,6 +150,7 @@ export function createMcpServer({
   const start = () => {
     stdin.on("data", onData);
     stdin.on("end", cleanup);
+    stdin.on("close", cleanup);
     stdin.on("error", () => {});
     stdout.on("error", () => {});
     process.on("SIGINT", () => {

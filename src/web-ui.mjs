@@ -8,6 +8,11 @@ import { buildSessionSummaries, buildSessionDetail } from "./log-parser.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_INDEX_PATH = path.resolve(__dirname, "..", "public", "index.html");
+let activeUiUrl = null;
+
+export function getUiUrl() {
+  return activeUiUrl;
+}
 
 function sendJson(res, statusCode, payload) {
   const body = JSON.stringify(payload);
@@ -60,7 +65,7 @@ export function createUiServer({ indexPath = PUBLIC_INDEX_PATH } = {}) {
     }
 
     if (pathname === "/api/sessions") {
-      const jobs = listJobs({ limit: 200 }, isManagedRunning);
+      const jobs = listJobs({ limit: 500 }, isManagedRunning);
       const sessions = buildSessionSummaries(jobs);
       sendJson(res, 200, { bridgeHome: getBridgeHome(), sessions });
       return;
@@ -73,7 +78,7 @@ export function createUiServer({ indexPath = PUBLIC_INDEX_PATH } = {}) {
         sendJson(res, 400, { error: "Invalid session_id" });
         return;
       }
-      const jobs = listJobs({ limit: 200 }, isManagedRunning);
+      const jobs = listJobs({ sessionId, limit: Infinity }, isManagedRunning);
       const detail = buildSessionDetail(sessionId, jobs);
       if (!detail) {
         sendJson(res, 404, { error: "Session not found" });
@@ -97,6 +102,8 @@ export function startUiServer({
   const server = createUiServer();
   server.on("error", (err) => {
     if (ignorePortInUse && err?.code === "EADDRINUSE") {
+      // shortcut: multi-window MCP shares port without leader election; closing the first instance stops the UI
+      activeUiUrl = `http://${host}:${port}`;
       logStream?.write?.(
         `[agy-omp-bridge] Web UI port ${port} already in use; reusing existing UI instance.\n`
       );
@@ -109,8 +116,9 @@ export function startUiServer({
   server.listen(port, host, () => {
     const addr = server.address();
     const actualPort = typeof addr === "object" && addr ? addr.port : port;
+    activeUiUrl = `http://${host}:${actualPort}`;
     logStream?.write?.(
-      `[agy-omp-bridge] Web UI listening at http://${host}:${actualPort}\n` +
+      `[agy-omp-bridge] Web UI listening at ${activeUiUrl}\n` +
         `[agy-omp-bridge] Reading jobs from: ${getBridgeHome()}\n`
     );
   });

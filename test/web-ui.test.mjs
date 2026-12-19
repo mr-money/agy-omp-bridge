@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseJobLog, buildSessionSummaries, buildSessionDetail } from "../src/log-parser.mjs";
-import { createUiServer, startUiServer } from "../src/web-ui.mjs";
+import { createUiServer, startUiServer, getUiUrl } from "../src/web-ui.mjs";
 import { PassThrough } from "node:stream";
 import { saveJob, jobPaths } from "../src/store.mjs";
 
@@ -181,8 +181,55 @@ test("startUiServer ignores EADDRINUSE safely when ignorePortInUse is true", asy
   await new Promise((r) => setTimeout(r, 80));
   try {
     assert.match(logged, /already in use/);
+    assert.equal(getUiUrl(), `http://127.0.0.1:${port}`);
   } finally {
     second.close();
     await new Promise((resolve) => first.close(resolve));
   }
+});
+
+test("buildSessionSummaries deduplicates changedFiles and keeps first-turn preview", async () => {
+  await withTempBridgeHome(async () => {
+    const p1 = jobPaths("job_sum_1");
+    const p2 = jobPaths("job_sum_2");
+    fs.mkdirSync(path.dirname(p1.prompt), { recursive: true });
+    fs.writeFileSync(p1.prompt, "Initial turn prompt", "utf8");
+    fs.writeFileSync(p2.prompt, "Follow-up turn prompt", "utf8");
+
+    const j1 = {
+      jobId: "job_sum_1",
+      sessionId: "sess-sum",
+      mode: "execute",
+      cwd: path.resolve(os.tmpdir()),
+      status: "done",
+      phase: "done",
+      changedFiles: ["a.js", "b.js"],
+      toolsUsed: ["edit"],
+      startedAt: "2026-12-19T05:00:00.000Z",
+      endedAt: "2026-12-19T05:00:05.000Z",
+      elapsedSec: 5,
+      promptPath: p1.prompt,
+    };
+    const j2 = {
+      jobId: "job_sum_2",
+      sessionId: "sess-sum",
+      mode: "execute",
+      cwd: path.resolve(os.tmpdir()),
+      status: "done",
+      phase: "done",
+      changedFiles: ["b.js", "c.js"],
+      toolsUsed: ["write"],
+      startedAt: "2026-12-19T05:01:00.000Z",
+      endedAt: "2026-12-19T05:01:07.000Z",
+      elapsedSec: 7,
+      promptPath: p2.prompt,
+    };
+
+    // Pass newest-first (as listJobs returns) to verify preview still picks turn 1.
+    const [summary] = buildSessionSummaries([j2, j1]);
+    assert.equal(summary.turnCount, 2);
+    assert.equal(summary.changedFilesCount, 3);
+    assert.equal(summary.totalElapsedSec, 12);
+    assert.equal(summary.preview, "Initial turn prompt");
+  });
 });

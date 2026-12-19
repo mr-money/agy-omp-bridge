@@ -32,12 +32,12 @@ Use the `agy-omp-bridge` MCP tools to pair Antigravity **Orchestrator** (**Neon*
 
 ## 3. Long-Running & Waiting Rules
 
-- Both `omp_discuss` and `omp_execute` wait up to `wait_sec` (default `60s`, max `90s`) and return `status: "running"` with `job_id`, `phase`, `last_activity_sec_ago`, and `log_tail` when the worker is still thinking/running.
-- If `status === "running"`, call `omp_wait(job_id, wait_sec=60)` **at most twice** in a turn (~3 minutes total). If still running, stop polling and report `job_id`, `session_id`, `elapsed_sec`, `phase`, and `log_path` to the user (or use `omp_cancel(job_id)` if clearly stuck).
+- Both `omp_discuss` and `omp_execute` wait up to `wait_sec` (default `60s`, max `90s`) and return `status: "running"` with `job_id`, `phase`, `last_tool`, and `last_activity_sec_ago` when the worker is still thinking/running.
+- If `status === "running"`, check `last_activity_sec_ago`: while the worker shows active progress (`last_activity_sec_ago < 120` with advancing `phase`/`last_tool`), you may call `omp_wait(job_id, wait_sec=60)` up to **4 times**. If stalled (`last_activity_sec_ago >= 120`) or still running after 4 waits, stop polling and report `job_id`, `session_id`, `elapsed_sec`, `phase`, `last_tool`, and `log_path` to the user (or use `omp_cancel(job_id)` if clearly stuck).
 - If a prior turn on a session was cancelled/interrupted and resuming fails, start a new session with a short recap (or tell the user they can recover with `omp --restore`).
 
 ## 4. Concurrency & Safety Rules
 
 - **Do not edit files in the same repository while `omp_execute` is running** unless it was launched with `use_worktree: true`.
-- Prefer `use_worktree: true` for parallel or risky edits; remember to review and cherry-pick/apply changes from the reported worktree path back to the main repo.
+- Prefer `use_worktree: true` for parallel or risky edits. Resuming a `use_worktree: true` `omp_execute` session automatically reuses the same worktree (do not pass `use_worktree: true` when resuming an in-place session); review/apply changes from the reported `worktree_path`, then remind the user to clean it up with `git worktree remove <worktree_path>`.
 - Never ask `omp_execute` to run `git push`, `git reset --hard`, modify files outside `cwd`, or start long-running dev/watch servers.

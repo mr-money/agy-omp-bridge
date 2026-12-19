@@ -12,7 +12,7 @@
 | **内部执行（Internal Executor）** | Antigravity（如 Helium） | IDE 内常规改动、测试、UI 验证，以及 `omp` 返工 2 轮仍失败时的兜底接管 |
 | **外部执行（External Worker）** | 本地 `omp` CLI（`default` 角色） | 只读代码勘察与方案讨论（`omp_discuss`），以及边界明确的施工任务（`omp_execute`） |
 
-所有 `omp` 调用均以隔离的无头模式运行（`--mode json --no-rules --no-lsp --no-extensions --no-title --offline`），并将 `stdin` 设为 `ignore`（防止 `omp -p` 挂起等待 EOF）、`stdout`/`stderr` 完整重定向到单任务日志文件（绝不污染 MCP stdio 通道），同时在 `~/.omp/mcp-bridge/` 下进行单任务单文件的原子持久化。
+所有 `omp` 调用均以隔离的无头模式运行（`--mode json --no-rules --no-lsp --no-extensions --no-skills --no-tools --no-title --offline --max-time`，`omp_execute` 额外启用 `--no-pty`），并将 `stdin` 设为 `ignore`（防止 `omp -p` 挂起等待 EOF）、`stdout`/`stderr` 完整重定向到单任务日志文件（绝不污染 MCP stdio 通道），同时在 `~/.omp/mcp-bridge/` 下进行单任务单文件的原子持久化。
 
 ## 环境要求
 
@@ -69,7 +69,7 @@ Windows 下建议在 `args` 中使用正斜杠路径（例如 `"E:/www/agy-omp-b
 ### 实用技巧
 
 - **随时亲自接管**：每次返回都会带 `session_id`，可在终端直接执行 `omp -r <session_id>` 进入该会话查看完整过程或继续对话。
-- **遇到长思考**：`omp_discuss` / `omp_execute` 默认等待 `60s`，超时会返回 `status: "running"` 与 `job_id`；可用 `omp_wait` 续等（配套 Skill 约束最多自动等 2 次，约 3 分钟）或用 `omp_cancel` 终止。
+- **遇到长思考**：`omp_discuss` / `omp_execute` 默认等待 `60s`，超时会返回 `status: "running"` 与 `job_id`、`phase`、`last_tool`、`last_activity_sec_ago`（不再返回原始日志尾部，防止 `thinking_delta` 泄漏）；可用 `omp_wait` 续等或用 `omp_cancel` 终止。
 - **换模型零配置**：修改 `omp` 的 `default` 角色模型后，无需改配置或重启 MCP，下一轮调用直接生效。
 - **避免抢改同目录**：`omp_execute` 未启用 `use_worktree: true` 时，请等该任务结束后再修改同一仓库文件。
 
@@ -96,7 +96,7 @@ node ./bin/agy-omp-bridge.mjs --ui --port 4317
 | :--- | :---: | :--- |
 | `omp_discuss` | 是 | 启动或继续一轮只读对话（仅挂载 `read,grep,glob,find`），用于代码勘察、方案讨论与第二意见，绝不改文件或执行 shell 命令。 |
 | `omp_execute` | 否 | 启动或继续一轮施工任务（挂载 `read,edit,write,bash,grep,glob` 与 `--auto-approve`），内置安全护栏、工作区互斥锁与增量 diff 归因，支持 `use_worktree: true`。 |
-| `omp_wait` | 是 | 等待处于 `running` 状态的任务（单次最长 `1–90s`），返回最终结果或实时心跳/日志尾部；若请求携带 `progressToken`，每 `15s` 发送一次 `notifications/progress`。 |
+| `omp_wait` | 是 | 等待处于 `running` 状态的任务（单次最长 `1–90s`），返回最终结果或实时 `phase` / `last_tool` 心跳；若请求携带 `progressToken`，每 `15s` 发送一次 `notifications/progress`。 |
 | `omp_cancel` | 否 | 终止运行中的任务及其整棵子进程树（Windows 下使用 `taskkill /PID <pid> /T /F`），并将对应会话标记为 `interrupted`。 |
 | `omp_sessions` | 是 | 列出最近与运行中的任务及 `session_id`（用户也可以直接在终端执行 `omp -r <session_id>` 接管查看）。 |
 
@@ -107,9 +107,9 @@ node ./bin/agy-omp-bridge.mjs --ui --port 4317
 - `session_id`：传入同模式的历史 `session_id` 续聊（`omp_discuss` → `omp_discuss`，`omp_execute` → `omp_execute` 审查返工）；跨模式切换会被拦截并返回 `session_mode_mismatch`。
 - `thinking`：可选思考档位覆盖（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`auto`）；省略时自动沿用 `omp` 的 `default` 角色设置。
 - `wait_sec`：同步等待多少秒后返回 `status: "running"`（范围 `1–90`，默认 `60`）。
-- `max_time`：仅 `omp_execute` 使用，传给 `omp --max-time` 的硬超时上限（默认 `"10m"`）。
+- `max_time`：传给 `omp --max-time` 的硬超时上限（默认 `"10m"`，支持 digits + 可选 `s`/`m`/`h` 后缀；`omp_discuss` 与 `omp_execute` 均支持）。
 - `max_reply_chars`：限制返回给调用方的回复长度（范围 `200–12000`，默认 `4000`），完整输出保留在日志文件中。
-- `use_worktree`：仅 `omp_execute` 使用；设为 `true` 时会在 `<OMP_BRIDGE_HOME>/worktrees/<job_id>` 下创建独立 detached git worktree 执行。
+- `use_worktree`：仅 `omp_execute` 使用；设为 `true` 时会在 `<OMP_BRIDGE_HOME>/worktrees/<job_id>` 下创建独立 detached git worktree（保留子目录）执行；同会话续聊自动复用原 worktree，完成后可按返回的 `worktree_path` 执行 `git worktree remove <path>` 清理。
 
 ## 环境变量
 
@@ -119,7 +119,7 @@ node ./bin/agy-omp-bridge.mjs --ui --port 4317
 ## 安全与设计要点
 
 - **不绑定特定模型**：从不传 `--model`；通过 `--offline` 将辅助服务限制在当前激活的默认 provider 内。
-- **不泄漏 thinking 块**：解析 `omp --mode json` 事件流时，仅提取助手消息中 `type: "text"` 的正文返回给上层。
+- **不泄漏 thinking 块**：解析 `omp --mode json` 事件流时，仅提取助手消息中 `type: "text"` 的正文返回给上层；任务仍在运行时仅返回 `phase`、`last_tool` 与活动时间，不再透传原始 JSON 日志尾部（避免 `thinking_delta` 泄漏）。
 - **增量 diff 归因**：`omp_execute` 启动前会记录当前脏文件/未跟踪文件快照（`status` + `size`/`sha1`），结束后仅在 `changed_files` 中汇报本轮新增、修改或删除的文件。
 - **单飞互斥锁**：禁止对同一 `session_id` 并发发送请求（`session_busy`），也禁止在同一仓库并发原地执行多个 `omp_execute`（`workspace_busy`）。
 - **进程树清理**：取消任务或 MCP 服务退出时清理整棵子进程树，避免 Windows 下残留僵尸子进程。

@@ -166,7 +166,10 @@ export function computeIncrementalDiff(cwd, preSnapshot) {
     changedFiles.push(relPath);
     if (afterEntry && afterEntry.status === "??") {
       untrackedFiles.push(relPath);
-    } else {
+    } else if (
+      (afterEntry && afterEntry.status !== "??") ||
+      (beforeEntry && beforeEntry.status !== "??")
+    ) {
       trackedChanged.push(relPath);
     }
   }
@@ -225,5 +228,21 @@ export function createWorktree(cwd, jobId) {
     const errText = (res.stderr || res.stdout || "").trim();
     throw new Error(`Failed to create git worktree: ${errText || `exit ${res.status}`}`);
   }
-  return { gitRoot, worktreePath: wtPath };
+  const relSubdir = path.relative(gitRoot, cwd);
+  const candidateCwd =
+    relSubdir && !relSubdir.startsWith("..") ? path.join(wtPath, relSubdir) : wtPath;
+  const worktreeCwd = fs.existsSync(candidateCwd) ? candidateCwd : wtPath;
+  return { gitRoot, worktreePath: wtPath, worktreeCwd };
+}
+
+export function removeWorktree(gitRoot, worktreePath) {
+  if (!gitRoot || !worktreePath) return;
+  try {
+    spawnSync("git", ["-C", gitRoot, "worktree", "remove", "--force", worktreePath], {
+      windowsHide: true,
+      stdio: "ignore",
+    });
+  } catch {
+    // Best-effort rollback cleanup.
+  }
 }

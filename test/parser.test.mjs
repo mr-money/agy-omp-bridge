@@ -34,10 +34,12 @@ test("parseOmpJsonLine extracts session, metadata, and text without thinking lea
     JSON.stringify({
       type: "tool_execution_start",
       toolName: "read",
+      args: { path: "src/index.mjs" },
     }),
     state
   );
   assert.equal(state.phase, "tool:read");
+  assert.equal(state.lastTool, "read: src/index.mjs");
   assert.deepEqual(state.toolsUsed, ["read"]);
 
   parseOmpJsonLine(
@@ -113,6 +115,13 @@ test("buildOmpArgs never passes --model and enforces read-only vs execute flags"
   assert.equal(discussArgs.includes("--thinking"), false);
   assert.equal(discussArgs.includes("--offline"), true);
   assert.equal(discussArgs.includes("--no-rules"), true);
+  assert.equal(discussArgs.includes("--no-tools"), true);
+  assert.equal(discussArgs.includes("--no-skills"), true);
+  assert.equal(discussArgs.includes("--no-pty"), false);
+  assert.deepEqual(
+    discussArgs.slice(discussArgs.indexOf("--max-time"), discussArgs.indexOf("--max-time") + 2),
+    ["--max-time", "10m"]
+  );
   assert.equal(discussArgs.includes("--auto-approve"), false);
   assert.deepEqual(
     discussArgs.slice(discussArgs.indexOf("--tools"), discussArgs.indexOf("--tools") + 2),
@@ -141,6 +150,9 @@ test("buildOmpArgs never passes --model and enforces read-only vs execute flags"
     execArgs.slice(execArgs.indexOf("--thinking"), execArgs.indexOf("--thinking") + 2),
     ["--thinking", "high"]
   );
+  assert.equal(execArgs.includes("--no-tools"), true);
+  assert.equal(execArgs.includes("--no-skills"), true);
+  assert.equal(execArgs.includes("--no-pty"), true);
   assert.equal(execArgs.includes("--auto-approve"), true);
   assert.deepEqual(
     execArgs.slice(execArgs.indexOf("--max-time"), execArgs.indexOf("--max-time") + 2),

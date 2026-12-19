@@ -1,4 +1,5 @@
 import { listJobs } from "./store.mjs";
+import { getUiUrl } from "./web-ui.mjs";
 import {
   startOmpJob,
   waitForJob,
@@ -21,7 +22,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "omp_discuss",
     description:
-      "Start or continue a read-only discussion / code reconnaissance turn with the local omp CLI default role. Physically restricted to read-only tools (read, grep, glob, find). Never edits files or runs shell commands. Waits up to wait_sec (default 60s) and returns status=running with job_id if still thinking.",
+      "Start or continue a read-only discussion / code reconnaissance turn with the local omp CLI default role. Physically restricted to read-only built-in tools (read, grep, glob, find) with --no-tools/--no-skills. Never edits files or runs shell commands. Waits up to wait_sec (default 60s) and returns status=running with job_id, phase, and last_tool if still thinking.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -50,6 +51,11 @@ export const TOOL_DEFINITIONS = [
           maximum: 90,
           default: 60,
           description: "Max seconds to wait before returning status=running (1-90, default 60).",
+        },
+        max_time: {
+          type: "string",
+          default: "10m",
+          description: "Hard wall-clock limit passed to omp --max-time (default 10m).",
         },
         max_reply_chars: {
           type: "number",
@@ -129,7 +135,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "omp_wait",
     description:
-      "Wait up to wait_sec (max 90s) for a running omp_discuss or omp_execute job and return its final result or live heartbeat/log tail.",
+      "Wait up to wait_sec (max 90s) for a running omp_discuss or omp_execute job and return its final result or live phase/last_tool heartbeat.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -235,6 +241,7 @@ export async function callTool(name, args = {}, { onProgress } = {}) {
           sessionId: input.session_id,
           thinking: validateOptionalThinking(input.thinking),
           useWorktree: false,
+          maxTime: typeof input.max_time === "string" && input.max_time.trim() ? input.max_time.trim() : "10m",
           maxReplyChars: input.max_reply_chars,
         });
         const result = await waitForJob(job.jobId, {
@@ -305,7 +312,15 @@ export async function callTool(name, args = {}, { onProgress } = {}) {
           interrupted: Boolean(j.interrupted),
           resume_hint: `omp -r ${j.sessionId}`,
         }));
-        return asTextResult({ count: summary.length, jobs: summary }, false);
+        const webUiUrl = getUiUrl();
+        return asTextResult(
+          {
+            count: summary.length,
+            ...(webUiUrl ? { web_ui_url: webUiUrl } : {}),
+            jobs: summary,
+          },
+          false
+        );
       }
 
       default:

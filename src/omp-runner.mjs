@@ -18,7 +18,9 @@ import {
   captureGitSnapshot,
   computeIncrementalDiff,
   createWorktree,
+  removeWorktree,
 } from "./workspace.mjs";
+import { summarizeToolArgs } from "./log-parser.mjs";
 
 export const DISCUSS_SYSTEM_PROMPT = [
   "You are in read-only discussion and code reconnaissance mode.",
@@ -44,6 +46,30 @@ export const EXECUTE_SYSTEM_PROMPT = [
 const DEFAULT_MAX_REPLY_CHARS = 4000;
 const PROGRESS_INTERVAL_MS = 15_000;
 const DISK_POLL_INTERVAL_MS = 1_000;
+const SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{3,127}$/;
+const MAX_TIME_RE = /^\d+[smh]?$/;
+
+function validateSessionId(sessionId) {
+  const trimmed = sessionId.trim();
+  if (!SESSION_ID_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid session_id: ${trimmed}. Must match ${SESSION_ID_RE} (no leading dash).`
+    );
+  }
+  return trimmed;
+}
+
+function validateMaxTime(maxTime) {
+  if (maxTime === undefined || maxTime === null || maxTime === "") return "10m";
+  if (typeof maxTime !== "string") {
+    throw new Error(`Invalid max_time: ${String(maxTime)}. Expected e.g. "600", "10m", "1h".`);
+  }
+  const trimmed = maxTime.trim();
+  if (!MAX_TIME_RE.test(trimmed)) {
+    throw new Error(`Invalid max_time: ${trimmed}. Expected digits with optional s/m/h suffix.`);
+  }
+  return trimmed;
+}
 
 const activeJobs = new Map();
 
@@ -108,6 +134,7 @@ export function createParserState(initialSessionId = null) {
     phase: "starting",
     lastActivityAt: Date.now(),
     toolsUsed: [],
+    lastTool: null,
     lastAssistantText: "",
     stopReason: null,
     errorMessage: null,
@@ -161,6 +188,8 @@ export function parseOmpJsonLine(line, state = createParserState()) {
     case "tool_execution_start": {
       const toolName = ev.toolName || ev.name || ev.tool?.name || "unknown";
       state.phase = `tool:${toolName}`;
+      const summary = summarizeToolArgs(toolName, ev.args);
+      state.lastTool = summary ? `${toolName}: ${summary}` : toolName;
       if (!state.toolsUsed.includes(toolName) && state.toolsUsed.length < 30) {
         state.toolsUsed.push(toolName);
       }
@@ -257,8 +286,12 @@ export function buildOmpArgs({
     "--no-rules",
     "--no-lsp",
     "--no-extensions",
+    "--no-skills",
+    "--no-tools",
     "--no-title",
     "--offline",
+    "--max-time",
+    maxTime || "10m",
   ];
 
   if (isResume) {
@@ -275,11 +308,10 @@ export function buildOmpArgs({
     args.push("--tools", "read,grep,glob,find", "--append-system-prompt", DISCUSS_SYSTEM_PROMPT);
   } else {
     args.push(
+      "--no-pty",
       "--tools",
       "read,edit,write,bash,grep,glob",
       "--auto-approve",
-      "--max-time",
-      maxTime || "10m",
       "--append-system-prompt",
       EXECUTE_SYSTEM_PROMPT
     );
@@ -293,25 +325,6 @@ function truncateText(text, maxChars, logPath) {
   if (!text) return "";
   if (text.length <= maxChars) return text;
   return `${text.slice(0, maxChars)}\n\n...(truncated to ${maxChars} chars; full log: ${logPath})`;
-}
-
-function readLogTail(logPath, maxBytes = 1200) {
-  try {
-    const stat = fs.statSync(logPath);
-    if (stat.size === 0) return "";
-    const start = Math.max(0, stat.size - maxBytes);
-    const fd = fs.openSync(logPath, "r");
-    try {
-      const len = stat.size - start;
-      const buf = Buffer.alloc(len);
-      fs.readSync(fd, buf, 0, len, start);
-      return buf.toString("utf8").trim();
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch {
-    return "";
-  }
 }
 
 export function isManagedRunning(jobId) {
@@ -335,11 +348,11 @@ function formatRunningResponse(job, runtimeState) {
     model: runtimeState?.model || job.model || null,
     provider: runtimeState?.provider || job.provider || null,
     phase: runtimeState?.phase || job.phase || "running",
+    last_tool: runtimeState?.lastTool || job.lastTool || null,
     tools_used: runtimeState?.toolsUsed || job.toolsUsed || [],
     elapsed_sec: Math.max(0, Math.round((now - startedMs) / 1000)),
     last_activity_sec_ago: Math.max(0, Math.round((now - lastActivityMs) / 1000)),
     log_path: job.logPath,
-    log_tail: readLogTail(job.logPath, 600),
   };
 }
 
@@ -360,10 +373,18 @@ function formatFinalResponse(job) {
     log_path: job.logPath,
   };
   if (job.mode === "execute") {
+    const isGitRepo = job.isGitRepo ?? Boolean(job.gitRoot);
     res.use_worktree = Boolean(job.useWorktree);
+    if (job.useWorktree && job.worktreePath) {
+      res.worktree_path = job.worktreePath;
+    }
+    res.is_git_repo = isGitRepo;
     res.changed_files = job.changedFiles || [];
     res.untracked_files = job.untrackedFiles || [];
     res.diff_stat = job.diffStat || "";
+    if (!isGitRepo) {
+      res.diff_note = "Target cwd is not a git repository; incremental diff attribution is unavailable.";
+    }
   }
   if (job.error) {
     res.error = job.error;
@@ -393,9 +414,10 @@ export function startOmpJob({
 
   const resolvedCwd = resolveCwd(cwd);
   const baseGitRoot = getGitRoot(resolvedCwd);
-  const isResume = Boolean(sessionId && sessionId.trim());
+  const validatedMaxTime = validateMaxTime(maxTime);
+  const isResume = Boolean(sessionId && String(sessionId).trim());
   const normalizedSessionId = isResume
-    ? sessionId.trim()
+    ? validateSessionId(String(sessionId))
     : crypto.randomUUID().toLowerCase();
 
   if (isResume) {
@@ -410,7 +432,48 @@ export function startOmpJob({
     }
   }
 
-  if (mode === "execute" && !useWorktree) {
+  const priorJobForSession = isResume
+    ? findLastJobForSession(normalizedSessionId, isManagedRunning)
+    : null;
+  if (priorJobForSession && priorJobForSession.mode !== mode) {
+    const err = new Error(
+      `Cannot resume session ${normalizedSessionId} across modes (${priorJobForSession.mode} -> ${mode}) because omp does not refresh function-calling tool schemas mid-session. Start a new omp_${mode} session and include the agreed summary/spec.`
+    );
+    err.code = "session_mode_mismatch";
+    throw err;
+  }
+
+  let effectiveCwd = resolvedCwd;
+  let gitRoot = baseGitRoot;
+  let worktreePath = null;
+  let effectiveUseWorktree = Boolean(mode === "execute" && useWorktree);
+  let reusedWorktree = false;
+
+  if (isResume && priorJobForSession && mode === "execute") {
+    if (priorJobForSession.useWorktree) {
+      const priorCwd = priorJobForSession.effectiveCwd;
+      if (!priorCwd || !fs.existsSync(priorCwd)) {
+        const err = new Error(
+          `Worktree for session ${normalizedSessionId} no longer exists (${priorCwd || "unknown"}). Start a new omp_execute session.`
+        );
+        err.code = "worktree_missing";
+        throw err;
+      }
+      effectiveCwd = priorCwd;
+      worktreePath = priorJobForSession.worktreePath || getGitRoot(effectiveCwd);
+      gitRoot = getGitRoot(effectiveCwd);
+      effectiveUseWorktree = true;
+      reusedWorktree = true;
+    } else if (useWorktree) {
+      const err = new Error(
+        `Cannot enable use_worktree when resuming an in-place session (${normalizedSessionId}). Start a new omp_execute session with use_worktree: true.`
+      );
+      err.code = "worktree_mode_mismatch";
+      throw err;
+    }
+  }
+
+  if (mode === "execute" && !effectiveUseWorktree) {
     const busyWorkspaceJob = findActiveExecuteJobForCwd(
       resolvedCwd,
       baseGitRoot,
@@ -426,16 +489,6 @@ export function startOmpJob({
     }
   }
 
-  const priorJobForSession = isResume
-    ? findLastJobForSession(normalizedSessionId, isManagedRunning)
-    : null;
-  if (priorJobForSession && priorJobForSession.mode !== mode) {
-    const err = new Error(
-      `Cannot resume session ${normalizedSessionId} across modes (${priorJobForSession.mode} -> ${mode}) because omp does not refresh function-calling tool schemas mid-session. Start a new omp_${mode} session and include the agreed summary/spec.`
-    );
-    err.code = "session_mode_mismatch";
-    throw err;
-  }
   const priorInterrupted = Boolean(
     priorJobForSession &&
       (priorJobForSession.status === "cancelled" || priorJobForSession.interrupted)
@@ -445,12 +498,13 @@ export function startOmpJob({
   const jobId = `omp-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   const paths = jobPaths(jobId);
 
-  let effectiveCwd = resolvedCwd;
-  let gitRoot = baseGitRoot;
-  if (mode === "execute" && useWorktree) {
+  let createdWorktree = false;
+  if (mode === "execute" && effectiveUseWorktree && !reusedWorktree) {
     const wt = createWorktree(resolvedCwd, jobId);
     gitRoot = wt.gitRoot;
-    effectiveCwd = wt.worktreePath;
+    worktreePath = wt.worktreePath;
+    effectiveCwd = wt.worktreeCwd;
+    createdWorktree = true;
   }
 
   const preSnapshot = mode === "execute" ? captureGitSnapshot(effectiveCwd) : null;
@@ -463,7 +517,7 @@ export function startOmpJob({
     sessionId: normalizedSessionId,
     isResume,
     thinking,
-    maxTime,
+    maxTime: validatedMaxTime,
     promptPath: paths.prompt,
   });
 
@@ -481,6 +535,9 @@ export function startOmpJob({
     });
   } catch (err) {
     logStream.end();
+    if (createdWorktree) {
+      removeWorktree(baseGitRoot, worktreePath);
+    }
     throw new Error(`Failed to spawn omp (${ompBin}): ${err.message}`);
   }
 
@@ -491,13 +548,16 @@ export function startOmpJob({
     cwd: resolvedCwd,
     effectiveCwd,
     gitRoot,
-    useWorktree: Boolean(mode === "execute" && useWorktree),
+    worktreePath,
+    useWorktree: effectiveUseWorktree,
+    isGitRepo: Boolean(gitRoot),
     status: "running",
     phase: "starting",
     pid: child.pid || null,
     model: null,
     provider: null,
     toolsUsed: [],
+    lastTool: null,
     startedAt,
     lastActivityAt: startedAt,
     endedAt: null,
@@ -541,6 +601,7 @@ export function startOmpJob({
     job.provider = state.provider || job.provider;
     job.phase = state.phase;
     job.toolsUsed = [...state.toolsUsed];
+    job.lastTool = state.lastTool || job.lastTool;
     job.lastActivityAt = new Date(state.lastActivityAt).toISOString();
     try {
       saveJob(job);
@@ -590,6 +651,7 @@ export function startOmpJob({
       job.model = state.model || job.model;
       job.provider = state.provider || job.provider;
       job.toolsUsed = [...state.toolsUsed];
+      job.lastTool = state.lastTool || job.lastTool;
       job.stopReason = state.stopReason;
       job.exitCode = exitCode ?? null;
       job.endedAt = new Date(endMs).toISOString();
@@ -613,13 +675,15 @@ export function startOmpJob({
         job.status = "error";
         job.phase = "error";
         job.error = spawnErr.message;
-      } else if (exitCode !== 0 || state.stopReason === "error") {
+      } else if (exitCode !== 0 || state.stopReason === "error" || state.stopReason === "aborted") {
         job.status = "error";
         job.phase = "error";
         job.error =
           state.errorMessage ||
           stderrText.slice(0, 800) ||
-          `omp exited with code ${exitCode}`;
+          (state.stopReason === "aborted"
+            ? "omp stopped with stopReason=aborted (likely hit --max-time)."
+            : `omp exited with code ${exitCode}`);
         if (priorInterrupted) {
           job.sessionInterruptedHint =
             "Previous turn on this session was cancelled/interrupted. If resuming fails, start a new session with a concise recap (or recover interactively with `omp --restore`).";
@@ -632,6 +696,7 @@ export function startOmpJob({
       if (mode === "execute") {
         try {
           const diff = computeIncrementalDiff(effectiveCwd, preSnapshot);
+          job.isGitRepo = diff.isGitRepo;
           job.changedFiles = diff.changedFiles;
           job.untrackedFiles = diff.untrackedFiles;
           job.diffStat = diff.diffStat;

@@ -526,6 +526,8 @@
       timer: null,
       openDetails: new Set(),
       bridgeHome: "",
+      lastSidebarSig: "",
+      lastDetailSig: "",
     };
 
     const $ = (id) => document.getElementById(id);
@@ -556,7 +558,7 @@
     function renderMarkdown(raw) {
       if (!raw) return "";
       const blocks = [];
-      const text = String(raw).replace(/```([\w-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+      const text = String(raw).replace(/```([\w-]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
         const idx = blocks.push(`<pre><code>${esc(code)}</code></pre>`) - 1;
         return `\u0000CODE${idx}\u0000`;
       });
@@ -607,6 +609,14 @@
 
     function renderSidebar() {
       const list = filteredSessions();
+      const sig = JSON.stringify({
+        selectedId: state.selectedId,
+        filter: state.filter,
+        query: state.query,
+        items: list.map((s) => [s.sessionId, s.status, s.phase, s.hasRunning, s.turnCount, s.changedFilesCount, s.totalElapsedSec, s.updatedAt, s.preview]),
+      });
+      if (sig === state.lastSidebarSig) return;
+      state.lastSidebarSig = sig;
       const el = $("sessionList");
       if (list.length === 0) {
         el.innerHTML = `<div style="padding:18px;color:var(--muted);text-align:center;font-size:12.5px;">没有匹配的会话</div>`;
@@ -645,6 +655,9 @@
       const timeline = $("timeline");
 
       if (!detail) {
+        const emptySig = `empty:${state.bridgeHome}`;
+        if (emptySig === state.lastDetailSig) return;
+        state.lastDetailSig = emptySig;
         header.style.display = "none";
         timeline.innerHTML = `
           <div class="empty">
@@ -655,6 +668,10 @@
         `;
         return;
       }
+
+      const detailSig = JSON.stringify(detail);
+      if (detailSig === state.lastDetailSig) return;
+      state.lastDetailSig = detailSig;
 
       header.style.display = "flex";
       const modelLabel = detail.model ? `${detail.provider ? detail.provider + "/" : ""}${detail.model}` : "default";
@@ -672,41 +689,56 @@
       const nearBottom = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 80;
 
       timeline.innerHTML = detail.turns.map((t) => {
-        const thinkingSteps = (t.steps || []).filter((s) => s.kind === "thinking");
-        const toolSteps = (t.steps || []).filter((s) => s.kind === "tool");
+        let thinkIdx = 0;
+        let lastTextStep = "";
+        const steps = t.steps || [];
+        const stepsHtml = steps.map((st, i) => {
+          if (st.kind === "thinking") {
+            const idx = thinkIdx++;
+            const key = `${t.jobId}:think:${idx}`;
+            const open = state.openDetails.has(key) ? "open" : "";
+            const dur = st.durationMs ? ` · ${(st.durationMs / 1000).toFixed(1)}s` : "";
+            return `<details class="box thinking" data-dkey="${esc(key)}" ${open}>
+              <summary>思考过程 #${idx + 1}${dur}</summary>
+              <div class="box-body">${esc(st.text)}</div>
+            </details>`;
+          }
+          if (st.kind === "tool") {
+            const key = `${t.jobId}:tool:${st.id || i}`;
+            const open = state.openDetails.has(key) ? "open" : "";
+            const stCls = st.status === "error" ? "tool-err" : (st.status === "running" ? "tool-run" : "tool-ok");
+            const stText = st.status === "error" ? "ERR" : (st.status === "running" ? "RUN" : "OK");
+            const body = [
+              st.argsPreview ? `参数:\n${st.argsPreview}` : "",
+              st.resultText ? `返回:\n${st.resultText}` : "",
+            ].filter(Boolean).join("\n\n") || "(无输出)";
+            return `<details class="box tool-item" data-dkey="${esc(key)}" ${open}>
+              <summary><span class="tool-name">${esc(st.name)}</span> <span>${esc(st.summary)}</span> <span class="${stCls}" style="margin-left:auto;">${stText}</span></summary>
+              <div class="box-body">${esc(body)}</div>
+            </details>`;
+          }
+          if (st.kind === "text" && st.text) {
+            lastTextStep = st.text;
+            return `<div class="md">${renderMarkdown(st.text)}</div>`;
+          }
+          return "";
+        }).join("");
 
-        const thinkingHtml = thinkingSteps.length > 0 || t.liveThinking
-          ? thinkingSteps.map((st, i) => {
-              const key = `${t.jobId}:think:${i}`;
-              const open = state.openDetails.has(key) ? "open" : "";
-              const dur = st.durationMs ? ` · ${(st.durationMs / 1000).toFixed(1)}s` : "";
-              return `<details class="box thinking" data-dkey="${esc(key)}" ${open}>
-                <summary>思考过程 #${i + 1}${dur}</summary>
-                <div class="box-body">${esc(st.text)}</div>
-              </details>`;
-            }).join("") +
-            (t.liveThinking ? `<details class="box thinking" open>
+        const liveHtml = t.status === "running"
+          ? (t.liveThinking ? `<details class="box thinking" open>
               <summary>正在思考...</summary>
               <div class="box-body">${esc(t.liveThinking)}</div>
-            </details>` : "")
+            </details>` : "") +
+            (t.liveText ? `<div class="md">${renderMarkdown(t.liveText)}</div>` : "")
           : "";
 
-        const toolsHtml = toolSteps.length > 0
-          ? `<div class="tools-stack">${toolSteps.map((st, i) => {
-              const key = `${t.jobId}:tool:${st.id || i}`;
-              const open = state.openDetails.has(key) ? "open" : "";
-              const stCls = st.status === "error" ? "tool-err" : (st.status === "running" ? "tool-run" : "tool-ok");
-              const stText = st.status === "error" ? "ERR" : (st.status === "running" ? "RUN" : "OK");
-              const body = [
-                st.argsPreview ? `参数:\n${st.argsPreview}` : "",
-                st.resultText ? `返回:\n${st.resultText}` : "",
-              ].filter(Boolean).join("\n\n") || "(无输出)";
-              return `<details class="box tool-item" data-dkey="${esc(key)}" ${open}>
-                <summary><span class="tool-name">${esc(st.name)}</span> <span>${esc(st.summary)}</span> <span class="${stCls}" style="margin-left:auto;">${stText}</span></summary>
-                <div class="box-body">${esc(body)}</div>
-              </details>`;
-            }).join("")}</div>`
-          : "";
+        const hasTrailingReply =
+          t.reply && t.reply.trim() && t.reply.trim() !== lastTextStep.trim();
+        const replyHtml = hasTrailingReply
+          ? `<div class="md">${renderMarkdown(t.reply)}</div>`
+          : (!stepsHtml && !liveHtml && t.status !== "running"
+            ? `<div style="color:var(--muted);font-size:12.5px;">(无文本回复)</div>`
+            : "");
 
         const untrackedSet = new Set(t.untrackedFiles || []);
         const filesHtml = t.mode === "execute" && ((t.changedFiles && t.changedFiles.length) || t.diffStat)
@@ -730,11 +762,6 @@
           ? `<div class="err-banner">${esc(t.error)}</div>`
           : "";
 
-        const replySource = t.reply || t.liveText || "";
-        const replyHtml = replySource
-          ? `<div class="md">${renderMarkdown(replySource)}</div>`
-          : (t.status === "running" ? "" : `<div style="color:var(--muted);font-size:12.5px;">(无文本回复)</div>`);
-
         return `
           <div class="turn-group">
             <div class="turn-divider">第 ${t.index} 轮 · ${esc(t.mode)} · ${esc(t.jobId)}${t.elapsedSec != null ? ` · ${fmtDuration(t.elapsedSec)}` : ""}</div>
@@ -756,8 +783,8 @@
                 </span>
               </div>
               ${runningHtml}
-              ${thinkingHtml}
-              ${toolsHtml}
+              ${stepsHtml}
+              ${liveHtml}
               ${replyHtml}
               ${filesHtml}
               ${errHtml}
@@ -814,6 +841,8 @@
       if (state.selectedId === sid) return;
       state.selectedId = sid;
       state.detail = null;
+      state.lastSidebarSig = "";
+      state.lastDetailSig = "";
       renderSidebar();
       await fetchDetail(sid);
     }
@@ -836,6 +865,7 @@
 
     $("searchInput").addEventListener("input", (e) => {
       state.query = e.target.value;
+      state.lastSidebarSig = "";
       renderSidebar();
     });
 
@@ -844,6 +874,7 @@
         for (const p of document.querySelectorAll(".pill")) p.classList.remove("active");
         pill.classList.add("active");
         state.filter = pill.dataset.filter;
+        state.lastSidebarSig = "";
         renderSidebar();
       });
     }

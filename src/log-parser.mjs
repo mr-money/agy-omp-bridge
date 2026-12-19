@@ -215,8 +215,22 @@ function safeReadUtf8(filePath, maxBytes = 2 * 1024 * 1024) {
   }
 }
 
+function computeElapsedSec(job) {
+  if (Number.isFinite(job.elapsedSec)) return job.elapsedSec;
+  if (job.status === "running" && job.startedAt) {
+    const startMs = Date.parse(job.startedAt);
+    if (Number.isFinite(startMs)) {
+      return Math.max(0, Math.round((Date.now() - startMs) / 1000));
+    }
+  }
+  return null;
+}
+
 export function buildSessionSummaries(jobs) {
   const bySession = new Map();
+  const changedBySession = new Map();
+  const firstPromptBySession = new Map();
+
   for (const job of jobs) {
     const sid = job.sessionId || job.jobId;
     if (!bySession.has(sid)) {
@@ -238,11 +252,19 @@ export function buildSessionSummaries(jobs) {
         preview: "",
         hasRunning: false,
       });
+      changedBySession.set(sid, new Set());
+      firstPromptBySession.set(sid, { startedAt: job.startedAt || "", promptPath: job.promptPath || "" });
     }
     const s = bySession.get(sid);
+    const changedSet = changedBySession.get(sid);
+    const firstPrompt = firstPromptBySession.get(sid);
+
     s.turnCount += 1;
-    s.totalElapsedSec += Number.isFinite(job.elapsedSec) ? job.elapsedSec : 0;
-    s.changedFilesCount += Array.isArray(job.changedFiles) ? job.changedFiles.length : 0;
+    s.totalElapsedSec += computeElapsedSec(job) || 0;
+    if (Array.isArray(job.changedFiles)) {
+      for (const f of job.changedFiles) changedSet.add(f);
+    }
+    s.changedFilesCount = changedSet.size;
     s.toolsCount += Array.isArray(job.toolsUsed) ? job.toolsUsed.length : 0;
     if (job.status === "running") s.hasRunning = true;
     if (!s.model && job.model) s.model = job.model;
@@ -254,11 +276,22 @@ export function buildSessionSummaries(jobs) {
       s.status = job.status;
       s.phase = job.phase;
     }
-    if (!s.startedAt || (job.startedAt && job.startedAt < s.startedAt)) {
+    if (job.startedAt && (!s.startedAt || job.startedAt < s.startedAt)) {
       s.startedAt = job.startedAt;
     }
-    if (!s.preview) {
-      const prompt = safeReadUtf8(job.promptPath, 4096).trim();
+    if (
+      job.promptPath &&
+      (!firstPrompt.promptPath || (job.startedAt && (!firstPrompt.startedAt || job.startedAt < firstPrompt.startedAt)))
+    ) {
+      firstPrompt.startedAt = job.startedAt || firstPrompt.startedAt;
+      firstPrompt.promptPath = job.promptPath;
+    }
+  }
+
+  for (const [sid, s] of bySession.entries()) {
+    const firstPrompt = firstPromptBySession.get(sid);
+    if (firstPrompt?.promptPath) {
+      const prompt = safeReadUtf8(firstPrompt.promptPath, 4096).trim();
       if (prompt) s.preview = prompt.replace(/\s+/g, " ").slice(0, 80);
     }
   }
@@ -297,7 +330,7 @@ export function buildSessionDetail(sessionId, jobs) {
       startedAt: job.startedAt,
       endedAt: job.endedAt || null,
       lastActivityAt: job.lastActivityAt || job.startedAt,
-      elapsedSec: job.elapsedSec ?? null,
+      elapsedSec: computeElapsedSec(job),
       toolsUsed: job.toolsUsed || [],
       prompt,
       reply: job.reply || "",

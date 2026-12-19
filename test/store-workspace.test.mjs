@@ -75,6 +75,9 @@ test("store persists jobs atomically, reconciles dead PIDs, and enforces lookup 
 
     const all = listJobs({ limit: 10 });
     assert.equal(all.length, 2);
+
+    const bySess = listJobs({ sessionId: "sess-1", limit: Infinity });
+    assert.deepEqual(bySess.map((j) => j.jobId), ["job_live_1"]);
   });
 });
 
@@ -125,6 +128,12 @@ test("computeIncrementalDiff excludes pre-existing dirty files unless modified a
     const diff2 = computeIncrementalDiff(repo, pre);
     assert.deepEqual(diff2.changedFiles, ["created.txt", "tracked.txt"]);
     assert.match(diff2.diffStat, /tracked\.txt/);
+    // Deleting a pre-existing untracked file should still be reported in changedFiles without crashing git diff.
+    fs.unlinkSync(path.join(repo, "preexisting.txt"));
+    const diff3 = computeIncrementalDiff(repo, pre);
+    assert.equal(diff3.changedFiles.includes("preexisting.txt"), true);
+    assert.equal(diff3.untrackedFiles.includes("preexisting.txt"), false);
+    assert.match(diff3.diffStat, /tracked\.txt/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
@@ -153,6 +162,62 @@ test("startOmpJob rejects resuming a discuss session in execute mode", () => {
           message: "Try switching modes",
         }),
       (err) => err?.code === "session_mode_mismatch" && /discuss -> execute/.test(err.message)
+    );
+  });
+});
+
+test("startOmpJob validates session_id, max_time, and worktree resume boundaries", () => {
+  withTempBridgeHome(() => {
+    const cwd = path.resolve(os.tmpdir());
+
+    assert.throws(
+      () => startOmpJob({ mode: "discuss", cwd, sessionId: "--flag-inject", message: "hi" }),
+      /Invalid session_id/
+    );
+    assert.throws(
+      () => startOmpJob({ mode: "discuss", cwd, maxTime: "10m;rm", message: "hi" }),
+      /Invalid max_time/
+    );
+
+    saveJob({
+      jobId: "job_wt_gone",
+      sessionId: "sess-wt-gone",
+      mode: "execute",
+      cwd,
+      effectiveCwd: path.join(cwd, "does-not-exist-worktree-xyz"),
+      useWorktree: true,
+      status: "done",
+      phase: "done",
+      pid: null,
+      startedAt: "2026-01-01T00:00:04.000Z",
+    });
+    assert.throws(
+      () => startOmpJob({ mode: "execute", cwd, sessionId: "sess-wt-gone", message: "resume" }),
+      (err) => err?.code === "worktree_missing"
+    );
+
+    saveJob({
+      jobId: "job_inplace",
+      sessionId: "sess-inplace",
+      mode: "execute",
+      cwd,
+      effectiveCwd: cwd,
+      useWorktree: false,
+      status: "done",
+      phase: "done",
+      pid: null,
+      startedAt: "2026-01-01T00:00:05.000Z",
+    });
+    assert.throws(
+      () =>
+        startOmpJob({
+          mode: "execute",
+          cwd,
+          sessionId: "sess-inplace",
+          useWorktree: true,
+          message: "switch to worktree",
+        }),
+      (err) => err?.code === "worktree_mode_mismatch"
     );
   });
 });
