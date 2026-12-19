@@ -73,6 +73,18 @@ Windows 下建议在 `args` 中使用正斜杠路径（例如 `"E:/www/agy-omp-b
 - **换模型零配置**：修改 `omp` 的 `default` 角色模型后，无需改配置或重启 MCP，下一轮调用直接生效。
 - **避免抢改同目录**：`omp_execute` 未启用 `use_worktree: true` 时，请等该任务结束后再修改同一仓库文件。
 
+## 可视化网页（Web UI）
+
+内置零依赖本地监控网页，可像网页版智能体对话一样实时查看双方的消息、折叠的思考过程、工具调用参数/返回以及本轮文件变更（仅绑定 `127.0.0.1`，只读访问 `~/.omp/mcp-bridge/jobs/`）：
+
+```bash
+npm run ui
+# 或自定义端口
+node ./bin/agy-omp-bridge.mjs --ui --port 4317
+```
+
+浏览器打开 `http://127.0.0.1:4317` 即可（支持按目录/`session_id`/模式筛选、实时 `2s` 刷新、一键复制 `omp -r <session_id>`）。
+
 ## MCP 工具列表
 
 | 工具 | 只读 | 说明 |

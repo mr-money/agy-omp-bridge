@@ -1,0 +1,327 @@
+import fs from "node:fs";
+import path from "node:path";
+
+const MAX_TOOL_RESULT_CHARS = 2500;
+const MAX_THINKING_CHARS = 8000;
+const MAX_ARGS_CHARS = 1200;
+
+function truncate(str, max) {
+  if (!str || typeof str !== "string") return "";
+  return str.length <= max ? str : `${str.slice(0, max)}\n...(已截断，共 ${str.length} 字符)`;
+}
+
+function safeJsonPreview(val, max = MAX_ARGS_CHARS) {
+  if (val === undefined || val === null) return "";
+  if (typeof val === "string") return truncate(val, max);
+  try {
+    return truncate(JSON.stringify(val, null, 2), max);
+  } catch {
+    return truncate(String(val), max);
+  }
+}
+
+function extractResultText(result) {
+  if (!result) return "";
+  if (typeof result === "string") return truncate(result, MAX_TOOL_RESULT_CHARS);
+  if (Array.isArray(result.content)) {
+    const parts = [];
+    for (const block of result.content) {
+      if (block && block.type === "text" && typeof block.text === "string") {
+        parts.push(block.text);
+      }
+    }
+    if (parts.length > 0) return truncate(parts.join("\n"), MAX_TOOL_RESULT_CHARS);
+  }
+  return safeJsonPreview(result, MAX_TOOL_RESULT_CHARS);
+}
+
+export function summarizeToolArgs(toolName, args) {
+  if (!args || typeof args !== "object") return "";
+  if (typeof args.path === "string" && args.path) return args.path;
+  if (typeof args.filePath === "string" && args.filePath) return args.filePath;
+  if (typeof args.command === "string" && args.command) return truncate(args.command, 160);
+  if (typeof args.pattern === "string" && args.pattern) {
+    return args.path ? `${args.pattern}  (${args.path})` : args.pattern;
+  }
+  if (typeof args.query === "string" && args.query) return args.query;
+  return truncate(JSON.stringify(args), 120);
+}
+
+export function parseJobLog(logContent) {
+  const steps = [];
+  const toolById = new Map();
+  let model = null;
+  let provider = null;
+  let livePhase = "starting";
+  let liveThinkingBuf = "";
+  let liveTextBuf = "";
+
+  const lines = (logContent || "").split(/\r?\n/);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line[0] !== "{") continue;
+
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      // Ignore partial trailing line while a job is still writing.
+      continue;
+    }
+    if (!ev || typeof ev !== "object" || !ev.type) continue;
+
+    switch (ev.type) {
+      case "message_start": {
+        const msg = ev.message;
+        if (msg?.role === "assistant") {
+          if (msg.model) model = msg.model;
+          if (msg.provider) provider = msg.provider;
+          livePhase = "thinking";
+          liveThinkingBuf = "";
+          liveTextBuf = "";
+        }
+        break;
+      }
+
+      case "message_update": {
+        const ame = ev.assistantMessageEvent;
+        if (!ame || typeof ame !== "object") break;
+        if (ame.type === "thinking_delta" && typeof ame.delta === "string") {
+          livePhase = "thinking";
+          if (liveThinkingBuf.length < MAX_THINKING_CHARS) {
+            liveThinkingBuf += ame.delta;
+          }
+        } else if (ame.type === "text_delta" && typeof ame.delta === "string") {
+          livePhase = "responding";
+          if (liveTextBuf.length < MAX_THINKING_CHARS) {
+            liveTextBuf += ame.delta;
+          }
+        } else if (typeof ame.type === "string" && ame.type.includes("tool")) {
+          livePhase = "tool_call";
+        }
+        break;
+      }
+
+      case "message_end": {
+        const msg = ev.message;
+        if (msg?.role !== "assistant") break;
+        if (msg.model) model = msg.model;
+        if (msg.provider) provider = msg.provider;
+
+        liveThinkingBuf = "";
+        liveTextBuf = "";
+
+        if (Array.isArray(msg.content)) {
+          for (const block of msg.content) {
+            if (!block || typeof block !== "object") continue;
+            if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim()) {
+              steps.push({
+                kind: "thinking",
+                text: truncate(block.thinking.trim(), MAX_THINKING_CHARS),
+                durationMs: typeof block.duration === "number" ? Math.round(block.duration) : null,
+              });
+            } else if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+              steps.push({
+                kind: "text",
+                text: block.text.trim(),
+              });
+            }
+          }
+        }
+        break;
+      }
+
+      case "tool_execution_start": {
+        const id = ev.toolCallId || `tool-${steps.length}`;
+        const name = ev.toolName || ev.name || ev.tool?.name || "unknown";
+        livePhase = `tool:${name}`;
+        const toolStep = {
+          kind: "tool",
+          id,
+          name,
+          summary: summarizeToolArgs(name, ev.args),
+          argsPreview: safeJsonPreview(ev.args),
+          resultText: "",
+          isError: false,
+          status: "running",
+        };
+        toolById.set(id, toolStep);
+        steps.push(toolStep);
+        break;
+      }
+
+      case "tool_execution_end": {
+        const id = ev.toolCallId;
+        const existing = id ? toolById.get(id) : null;
+        const isError = Boolean(ev.isError || ev.result?.isError);
+        const resultText = extractResultText(ev.result);
+        if (existing) {
+          existing.resultText = resultText;
+          existing.isError = isError;
+          existing.status = isError ? "error" : "done";
+        } else {
+          steps.push({
+            kind: "tool",
+            id: id || `tool-${steps.length}`,
+            name: ev.toolName || "unknown",
+            summary: "",
+            argsPreview: "",
+            resultText,
+            isError,
+            status: isError ? "error" : "done",
+          });
+        }
+        break;
+      }
+
+      case "agent_end": {
+        livePhase = "done";
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  return {
+    steps,
+    model,
+    provider,
+    livePhase,
+    liveThinking: liveThinkingBuf.trim(),
+    liveText: liveTextBuf.trim(),
+  };
+}
+
+function safeReadUtf8(filePath, maxBytes = 2 * 1024 * 1024) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return "";
+    const stat = fs.statSync(filePath);
+    if (stat.size <= maxBytes) {
+      return fs.readFileSync(filePath, "utf8");
+    }
+    const start = stat.size - maxBytes;
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const buf = Buffer.alloc(maxBytes);
+      fs.readSync(fd, buf, 0, maxBytes, start);
+      return buf.toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return "";
+  }
+}
+
+export function buildSessionSummaries(jobs) {
+  const bySession = new Map();
+  for (const job of jobs) {
+    const sid = job.sessionId || job.jobId;
+    if (!bySession.has(sid)) {
+      bySession.set(sid, {
+        sessionId: sid,
+        mode: job.mode,
+        cwd: job.effectiveCwd || job.cwd || "",
+        cwdName: path.basename(job.effectiveCwd || job.cwd || "") || "",
+        model: job.model || null,
+        provider: job.provider || null,
+        status: job.status,
+        phase: job.phase,
+        turnCount: 0,
+        totalElapsedSec: 0,
+        changedFilesCount: 0,
+        toolsCount: 0,
+        startedAt: job.startedAt,
+        updatedAt: job.endedAt || job.lastActivityAt || job.startedAt,
+        preview: "",
+        hasRunning: false,
+      });
+    }
+    const s = bySession.get(sid);
+    s.turnCount += 1;
+    s.totalElapsedSec += Number.isFinite(job.elapsedSec) ? job.elapsedSec : 0;
+    s.changedFilesCount += Array.isArray(job.changedFiles) ? job.changedFiles.length : 0;
+    s.toolsCount += Array.isArray(job.toolsUsed) ? job.toolsUsed.length : 0;
+    if (job.status === "running") s.hasRunning = true;
+    if (!s.model && job.model) s.model = job.model;
+    if (!s.provider && job.provider) s.provider = job.provider;
+
+    const jobTime = job.endedAt || job.lastActivityAt || job.startedAt || "";
+    if (!s.updatedAt || jobTime > s.updatedAt) {
+      s.updatedAt = jobTime;
+      s.status = job.status;
+      s.phase = job.phase;
+    }
+    if (!s.startedAt || (job.startedAt && job.startedAt < s.startedAt)) {
+      s.startedAt = job.startedAt;
+    }
+    if (!s.preview) {
+      const prompt = safeReadUtf8(job.promptPath, 4096).trim();
+      if (prompt) s.preview = prompt.replace(/\s+/g, " ").slice(0, 80);
+    }
+  }
+
+  return [...bySession.values()].sort((a, b) =>
+    (b.updatedAt || "").localeCompare(a.updatedAt || "")
+  );
+}
+
+export function buildSessionDetail(sessionId, jobs) {
+  const matched = jobs
+    .filter((j) => (j.sessionId || j.jobId) === sessionId)
+    .sort((a, b) => (a.startedAt || "").localeCompare(b.startedAt || ""));
+
+  if (matched.length === 0) return null;
+
+  const first = matched[0];
+  const last = matched[matched.length - 1];
+  const allChanged = new Set();
+  const turns = matched.map((job, idx) => {
+    const prompt = safeReadUtf8(job.promptPath, 256 * 1024);
+    const logContent = safeReadUtf8(job.logPath);
+    const parsed = parseJobLog(logContent);
+    for (const f of job.changedFiles || []) allChanged.add(f);
+
+    return {
+      index: idx + 1,
+      jobId: job.jobId,
+      mode: job.mode,
+      status: job.status,
+      phase: job.status === "running" ? parsed.livePhase || job.phase : job.phase,
+      cwd: job.effectiveCwd || job.cwd,
+      useWorktree: Boolean(job.useWorktree),
+      model: job.model || parsed.model || null,
+      provider: job.provider || parsed.provider || null,
+      startedAt: job.startedAt,
+      endedAt: job.endedAt || null,
+      lastActivityAt: job.lastActivityAt || job.startedAt,
+      elapsedSec: job.elapsedSec ?? null,
+      toolsUsed: job.toolsUsed || [],
+      prompt,
+      reply: job.reply || "",
+      error: job.error || null,
+      interrupted: Boolean(job.interrupted),
+      changedFiles: job.changedFiles || [],
+      untrackedFiles: job.untrackedFiles || [],
+      diffStat: job.diffStat || "",
+      steps: parsed.steps,
+      liveThinking: job.status === "running" ? parsed.liveThinking : "",
+      liveText: job.status === "running" ? parsed.liveText : "",
+    };
+  });
+
+  return {
+    sessionId,
+    mode: last.mode,
+    cwd: first.effectiveCwd || first.cwd || "",
+    model: last.model || turns.find((t) => t.model)?.model || null,
+    provider: last.provider || turns.find((t) => t.provider)?.provider || null,
+    status: turns.some((t) => t.status === "running") ? "running" : last.status,
+    totalElapsedSec: turns.reduce((acc, t) => acc + (t.elapsedSec || 0), 0),
+    allChangedFiles: [...allChanged].sort(),
+    resumeCommand: `omp -r ${sessionId}`,
+    turns,
+  };
+}

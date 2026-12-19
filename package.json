@@ -12,11 +12,13 @@
   },
   "scripts": {
     "start": "node ./bin/agy-omp-bridge.mjs",
+    "ui": "node ./bin/agy-omp-bridge.mjs --ui",
     "test": "node --test test/*.test.mjs"
   },
   "files": [
     "bin",
     "src",
+    "public",
     "skill",
     "README.md",
     "LICENSE"

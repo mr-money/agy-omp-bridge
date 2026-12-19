@@ -1,0 +1,162 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { parseJobLog, buildSessionSummaries, buildSessionDetail } from "../src/log-parser.mjs";
+import { createUiServer } from "../src/web-ui.mjs";
+import { saveJob, jobPaths } from "../src/store.mjs";
+
+async function withTempBridgeHome(fn) {
+  const prev = process.env.OMP_BRIDGE_HOME;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-ui-test-"));
+  process.env.OMP_BRIDGE_HOME = dir;
+  try {
+    return await fn(dir);
+  } finally {
+    if (prev === undefined) delete process.env.OMP_BRIDGE_HOME;
+    else process.env.OMP_BRIDGE_HOME = prev;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("parseJobLog parses thinking, tool calls, replies, and ignores partial trailing JSON", () => {
+  const log = [
+    JSON.stringify({
+      type: "message_start",
+      message: { role: "assistant", model: "demo-model", provider: "demo-provider" },
+    }),
+    JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        model: "demo-model",
+        provider: "demo-provider",
+        content: [
+          { type: "thinking", thinking: "Need to inspect note.txt first.", duration: 1200 },
+        ],
+      },
+    }),
+    JSON.stringify({
+      type: "tool_execution_start",
+      toolCallId: "t1",
+      toolName: "read",
+      args: { path: "note.txt" },
+    }),
+    JSON.stringify({
+      type: "tool_execution_end",
+      toolCallId: "t1",
+      toolName: "read",
+      isError: false,
+      result: { content: [{ type: "text", text: "alpha=42" }] },
+    }),
+    JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "Done reading note.txt." }],
+      },
+    }),
+    '{"type":"message_update","partial":true',
+  ].join("\n");
+
+  const parsed = parseJobLog(log);
+  assert.equal(parsed.model, "demo-model");
+  assert.equal(parsed.provider, "demo-provider");
+  assert.equal(parsed.steps.length, 3);
+  assert.equal(parsed.steps[0].kind, "thinking");
+  assert.equal(parsed.steps[0].durationMs, 1200);
+  assert.equal(parsed.steps[1].kind, "tool");
+  assert.equal(parsed.steps[1].status, "done");
+  assert.equal(parsed.steps[1].summary, "note.txt");
+  assert.equal(parsed.steps[1].resultText, "alpha=42");
+  assert.equal(parsed.steps[2].kind, "text");
+  assert.equal(parsed.steps[2].text, "Done reading note.txt.");
+});
+
+test("web UI server serves HTML and session/detail APIs", async () => {
+  await withTempBridgeHome(async () => {
+    const jobId = "job_ui_1";
+    const paths = jobPaths(jobId);
+    saveJob({
+      jobId,
+      sessionId: "sess-ui-1",
+      mode: "execute",
+      cwd: path.resolve(os.tmpdir()),
+      useWorktree: false,
+      status: "done",
+      phase: "done",
+      model: "demo-model",
+      provider: "demo-provider",
+      toolsUsed: ["write"],
+      changedFiles: ["hello.txt"],
+      untrackedFiles: ["hello.txt"],
+      diffStat: "",
+      reply: "Created hello.txt",
+      startedAt: "2026-12-19T05:00:00.000Z",
+      endedAt: "2026-12-19T05:00:05.000Z",
+      elapsedSec: 5,
+      logPath: paths.log,
+      promptPath: paths.prompt,
+    });
+    fs.writeFileSync(paths.prompt, "Create hello.txt", "utf8");
+    fs.writeFileSync(
+      paths.log,
+      JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: "tw",
+        toolName: "write",
+        args: { path: "hello.txt", content: "hi" },
+      }) +
+        "\n" +
+        JSON.stringify({
+          type: "tool_execution_end",
+          toolCallId: "tw",
+          toolName: "write",
+          isError: false,
+          result: { content: [{ type: "text", text: "ok" }] },
+        }) +
+        "\n",
+      "utf8"
+    );
+
+    const summaries = buildSessionSummaries([
+      JSON.parse(fs.readFileSync(paths.json, "utf8")),
+    ]);
+    assert.equal(summaries.length, 1);
+    assert.equal(summaries[0].changedFilesCount, 1);
+
+    const detail = buildSessionDetail("sess-ui-1", [
+      JSON.parse(fs.readFileSync(paths.json, "utf8")),
+    ]);
+    assert.equal(detail.turns[0].prompt, "Create hello.txt");
+    assert.equal(detail.turns[0].steps[0].name, "write");
+
+    const server = createUiServer();
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const htmlRes = await fetch(`${base}/`);
+      assert.equal(htmlRes.status, 200);
+      assert.match(await htmlRes.text(), /agy-omp-bridge/);
+
+      const listRes = await fetch(`${base}/api/sessions`);
+      assert.equal(listRes.status, 200);
+      const listJson = await listRes.json();
+      assert.equal(listJson.sessions.length, 1);
+      assert.equal(listJson.sessions[0].sessionId, "sess-ui-1");
+
+      const detailRes = await fetch(`${base}/api/sessions/sess-ui-1`);
+      assert.equal(detailRes.status, 200);
+      const detailJson = await detailRes.json();
+      assert.equal(detailJson.turns.length, 1);
+      assert.deepEqual(detailJson.allChangedFiles, ["hello.txt"]);
+
+      const notFoundRes = await fetch(`${base}/api/sessions/does-not-exist`);
+      assert.equal(notFoundRes.status, 404);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
