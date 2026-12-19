@@ -1,15 +1,15 @@
 ---
-name: omp-bridge
+name: agy-omp-bridge
 description: >-
-  Collaborate with the local omp CLI default model via the omp-bridge MCP server
+  Collaborate with the local omp CLI default model via the agy-omp-bridge MCP server
   alongside Antigravity Orchestrator (Neon + Helium). Use when delegating read-only
   code reconnaissance, second-opinion plan discussions, or well-scoped implementation
   tasks to local omp, or when continuing/reviewing an existing omp session.
 ---
 
-# omp-bridge Collaboration Guide
+# agy-omp-bridge Collaboration Guide
 
-Use the `omp-bridge` MCP tools to pair Antigravity **Orchestrator** (**Neon** planner/reviewer + **Helium** internal executor) with the user's local **`omp` `default` role** (never hardcode or assume a specific model name — omit `--model` and let `omp` use whatever `default` points to).
+Use the `agy-omp-bridge` MCP tools to pair Antigravity **Orchestrator** (**Neon** planner/reviewer + **Helium** internal executor) with the user's local **`omp` `default` role** (never hardcode or assume a specific model name — omit `--model` and let `omp` use whatever `default` points to).
 
 ## 1. Role Split
 

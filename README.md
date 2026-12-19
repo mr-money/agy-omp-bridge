@@ -24,12 +24,12 @@
 
 ### 1. 注册 MCP 服务
 
-在 Antigravity 的 `mcp_config.json`（通常位于 `~/.gemini/config/mcp_config.json`）中添加 `omp-bridge`：
+在 Antigravity 的 `mcp_config.json`（通常位于 `~/.gemini/config/mcp_config.json`）中添加 `agy-omp-bridge`：
 
 ```json
 {
   "mcpServers": {
-    "omp-bridge": {
+    "agy-omp-bridge": {
       "command": "node",
       "args": [
         "/absolute/path/to/agy-omp-bridge/bin/agy-omp-bridge.mjs"
@@ -44,7 +44,7 @@ Windows 下建议在 `args` 中使用正斜杠路径（例如 `"E:/www/agy-omp-b
 
 ### 2. 安装配套 Skill（可选，推荐）
 
-将 `skill/SKILL.md` 复制到 `~/.gemini/config/skills/omp-bridge/SKILL.md`，帮助 Antigravity 正确判断何时调用 `omp_discuss` 与 `omp_execute`、如何复用 `session_id`，以及如何避免无效轮询和同目录并发改动。
+将 `skill/SKILL.md` 复制到 `~/.gemini/config/skills/agy-omp-bridge/SKILL.md`，帮助 Antigravity 正确判断何时调用 `omp_discuss` 与 `omp_execute`、如何复用 `session_id`，以及如何避免无效轮询和同目录并发改动。
 
 ## MCP 工具列表
 
