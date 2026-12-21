@@ -9,7 +9,7 @@ description: >-
 
 # agy-omp-bridge Collaboration Guide
 
-Use the `agy-omp-bridge` MCP tools to pair Antigravity **Orchestrator** (**Neon** planner/reviewer + **Helium** internal executor) with the user's local **`omp` `default` role** (never hardcode or assume a specific model name — omit `--model` and let `omp` use whatever `default` points to).
+Use the `agy-omp-bridge` MCP tools to pair Antigravity **Orchestrator** (**Neon** planner/reviewer + **Helium** internal executor) with the user's local **`omp` `default` role** (omit `model` by default so `omp` uses whatever `default` points to; only pass an allowed explicit `model` override when the user or task specifically calls for routing to another model such as DeepSeek).
 
 ## 1. Role Split
 

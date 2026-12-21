@@ -528,6 +528,7 @@
       bridgeHome: "",
       lastSidebarSig: "",
       lastDetailSig: "",
+      lastDetailSummarySig: "",
     };
 
     const $ = (id) => document.getElementById(id);
@@ -807,7 +808,7 @@
       }
     }
 
-    async function fetchSessions() {
+    async function fetchSessions(forceDetail = false) {
       const res = await fetch("/api/sessions", { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
@@ -820,9 +821,23 @@
       }
       renderSidebar();
       if (state.selectedId) {
-        await fetchDetail(state.selectedId);
+        const selected = state.sessions.find((s) => s.sessionId === state.selectedId);
+        const summarySig = selected
+          ? `${selected.updatedAt}|${selected.status}|${selected.phase}|${selected.turnCount}`
+          : "";
+        if (
+          forceDetail ||
+          !state.detail ||
+          state.detail.sessionId !== state.selectedId ||
+          selected?.hasRunning ||
+          summarySig !== state.lastDetailSummarySig
+        ) {
+          state.lastDetailSummarySig = summarySig;
+          await fetchDetail(state.selectedId);
+        }
       } else {
         state.detail = null;
+        state.lastDetailSummarySig = "";
         renderDetail();
       }
     }
@@ -843,6 +858,7 @@
       state.detail = null;
       state.lastSidebarSig = "";
       state.lastDetailSig = "";
+      state.lastDetailSummarySig = "";
       renderSidebar();
       await fetchDetail(sid);
     }
@@ -887,7 +903,7 @@
       startPolling();
     });
 
-    $("refreshBtn").addEventListener("click", () => fetchSessions().catch(() => {}));
+    $("refreshBtn").addEventListener("click", () => fetchSessions(true).catch(() => {}));
 
     $("copyResumeBtn").addEventListener("click", async () => {
       if (!state.detail) return;

@@ -10,6 +10,10 @@ import {
   listJobs,
   findActiveJobForSession,
   findActiveExecuteJobForCwd,
+  cleanupOldJobs,
+  jobPaths,
+  getJobsDir,
+  getWorktreesDir,
 } from "../src/store.mjs";
 import {
   parseGitPorcelainZ,
@@ -219,5 +223,164 @@ test("startOmpJob validates session_id, max_time, and worktree resume boundaries
         }),
       (err) => err?.code === "worktree_mode_mismatch"
     );
+  });
+});
+
+test("cleanupOldJobs prunes expired/excess jobs, keeps running and referenced worktrees, and removes orphans", () => {
+  withTempBridgeHome(() => {
+    const nowMs = Date.parse("2026-12-20T00:00:00.000Z");
+    const dayMs = 86_400_000;
+    const oldIso = new Date(nowMs - 20 * dayMs).toISOString();
+    const midIso = new Date(nowMs - 5 * dayMs).toISOString();
+    const newIso = new Date(nowMs - 1 * dayMs).toISOString();
+    const wtDir = getWorktreesDir();
+    const jobsDir = getJobsDir();
+    fs.mkdirSync(wtDir, { recursive: true });
+    fs.mkdirSync(jobsDir, { recursive: true });
+
+    const writeArtifacts = (jobId) => {
+      const p = jobPaths(jobId);
+      fs.writeFileSync(p.log, "log\n", "utf8");
+      fs.writeFileSync(p.prompt, "prompt\n", "utf8");
+      return p;
+    };
+
+    // Expired job with its own unreferenced worktree.
+    const oldPaths = writeArtifacts("job_old_wt");
+    fs.mkdirSync(oldPaths.worktree, { recursive: true });
+    saveJob({
+      jobId: "job_old_wt",
+      sessionId: "s-old",
+      mode: "execute",
+      cwd: os.tmpdir(),
+      gitRoot: os.tmpdir(),
+      worktreePath: oldPaths.worktree,
+      useWorktree: true,
+      status: "done",
+      startedAt: oldIso,
+      endedAt: oldIso,
+    });
+
+    // Second expired job referencing the same worktree (must not double-remove/double-count).
+    writeArtifacts("job_old_wt_dup");
+    saveJob({
+      jobId: "job_old_wt_dup",
+      sessionId: "s-old",
+      mode: "execute",
+      cwd: os.tmpdir(),
+      gitRoot: os.tmpdir(),
+      worktreePath: oldPaths.worktree,
+      useWorktree: true,
+      status: "done",
+      startedAt: oldIso,
+      endedAt: oldIso,
+    });
+
+    // Expired job referencing a worktree that no longer exists (must not invoke callback or count).
+    writeArtifacts("job_old_wt_missing");
+    saveJob({
+      jobId: "job_old_wt_missing",
+      sessionId: "s-old-missing",
+      mode: "execute",
+      cwd: os.tmpdir(),
+      gitRoot: os.tmpdir(),
+      worktreePath: path.join(wtDir, "already_gone_wt"),
+      useWorktree: true,
+      status: "done",
+      startedAt: oldIso,
+      endedAt: oldIso,
+    });
+
+    // Expired job sharing a worktree that a newer kept job still references.
+    const sharedWt = path.join(wtDir, "shared_wt");
+    fs.mkdirSync(sharedWt, { recursive: true });
+    writeArtifacts("job_old_shared");
+    saveJob({
+      jobId: "job_old_shared",
+      sessionId: "s-shared",
+      mode: "execute",
+      cwd: os.tmpdir(),
+      gitRoot: os.tmpdir(),
+      worktreePath: sharedWt,
+      useWorktree: true,
+      status: "done",
+      startedAt: oldIso,
+      endedAt: oldIso,
+    });
+
+    // Kept recent job referencing sharedWt.
+    const newPaths = writeArtifacts("job_new_shared");
+    saveJob({
+      jobId: "job_new_shared",
+      sessionId: "s-shared",
+      mode: "execute",
+      cwd: os.tmpdir(),
+      gitRoot: os.tmpdir(),
+      worktreePath: sharedWt,
+      useWorktree: true,
+      status: "done",
+      startedAt: newIso,
+      endedAt: newIso,
+    });
+
+    // Another recent job that should be pruned by maxJobs=2 (running + job_new_shared fill cap).
+    const midPaths = writeArtifacts("job_mid_cap");
+    saveJob({
+      jobId: "job_mid_cap",
+      sessionId: "s-mid",
+      mode: "discuss",
+      cwd: os.tmpdir(),
+      status: "done",
+      startedAt: midIso,
+      endedAt: midIso,
+    });
+
+    // Running job with old timestamp must NEVER be removed.
+    const runPaths = writeArtifacts("job_running_old");
+    saveJob({
+      jobId: "job_running_old",
+      sessionId: "s-run",
+      mode: "discuss",
+      cwd: os.tmpdir(),
+      status: "running",
+      pid: process.pid,
+      startedAt: oldIso,
+    });
+
+    // Stale orphan worktree directory.
+    const orphanWt = path.join(wtDir, "orphan_wt");
+    fs.mkdirSync(orphanWt, { recursive: true });
+    const oldDate = new Date(nowMs - 20 * dayMs);
+    fs.utimesSync(orphanWt, oldDate, oldDate);
+
+    // Stale .tmp file.
+    const staleTmp = path.join(jobsDir, "leftover.json.123.tmp");
+    fs.writeFileSync(staleTmp, "{}", "utf8");
+    const tmpOldDate = new Date(nowMs - 2 * 60 * 60 * 1000);
+    fs.utimesSync(staleTmp, tmpOldDate, tmpOldDate);
+
+    const removedCallbacks = [];
+    const res = cleanupOldJobs({
+      maxJobs: 2,
+      maxAgeDays: 14,
+      nowMs,
+      removeWorktreeFn: (_gitRoot, wtPath) => removedCallbacks.push(wtPath),
+    });
+
+    assert.equal(res.removedJobs, 5);
+    assert.equal(res.removedWorktrees, 2);
+    assert.deepEqual(removedCallbacks, [oldPaths.worktree]);
+
+    assert.equal(fs.existsSync(oldPaths.json), false);
+    assert.equal(fs.existsSync(oldPaths.log), false);
+    assert.equal(fs.existsSync(oldPaths.prompt), false);
+    assert.equal(fs.existsSync(oldPaths.worktree), false);
+    assert.equal(fs.existsSync(midPaths.json), false);
+    assert.equal(fs.existsSync(orphanWt), false);
+    assert.equal(fs.existsSync(staleTmp), false);
+
+    assert.equal(fs.existsSync(newPaths.json), true);
+    assert.equal(fs.existsSync(sharedWt), true);
+    assert.equal(fs.existsSync(runPaths.json), true);
   });
 });

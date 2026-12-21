@@ -47,150 +47,241 @@ export function summarizeToolArgs(toolName, args) {
   return truncate(JSON.stringify(args), 120);
 }
 
-export function parseJobLog(logContent) {
-  const steps = [];
-  const toolById = new Map();
-  let model = null;
-  let provider = null;
-  let livePhase = "starting";
-  let liveThinkingBuf = "";
-  let liveTextBuf = "";
-
-  const lines = (logContent || "").split(/\r?\n/);
-  for (const raw of lines) {
-    const line = raw.trim();
-    if (!line || line[0] !== "{") continue;
-
-    let ev;
-    try {
-      ev = JSON.parse(line);
-    } catch {
-      // Ignore partial trailing line while a job is still writing.
-      continue;
+function extractTextFromContent(content) {
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const block of content) {
+    if (block && block.type === "text" && typeof block.text === "string") {
+      parts.push(block.text);
     }
-    if (!ev || typeof ev !== "object" || !ev.type) continue;
+  }
+  return parts.join("\n").trim();
+}
 
-    switch (ev.type) {
-      case "message_start": {
-        const msg = ev.message;
-        if (msg?.role === "assistant") {
-          if (msg.model) model = msg.model;
-          if (msg.provider) provider = msg.provider;
-          livePhase = "thinking";
-          liveThinkingBuf = "";
-          liveTextBuf = "";
-        }
-        break;
+export function createParserState(initialSessionId = null, { collectSteps = false } = {}) {
+  const state = {
+    sessionId: initialSessionId,
+    model: null,
+    provider: null,
+    phase: "starting",
+    lastActivityAt: Date.now(),
+    toolsUsed: [],
+    lastTool: null,
+    lastAssistantText: "",
+    stopReason: null,
+    errorMessage: null,
+    agentEnded: false,
+  };
+  if (collectSteps) {
+    state._collectSteps = true;
+    state.steps = [];
+    state._toolById = new Map();
+    state.liveThinkingBuf = "";
+    state.liveTextBuf = "";
+  }
+  return state;
+}
+
+export function parseOmpJsonLine(line, state = createParserState()) {
+  const trimmed = (line || "").trim();
+  if (!trimmed || trimmed[0] !== "{") return state;
+
+  let ev;
+  try {
+    ev = JSON.parse(trimmed);
+  } catch {
+    // Ignore partial trailing line while a job is still writing.
+    return state;
+  }
+  if (!ev || typeof ev !== "object" || !ev.type) return state;
+
+  state.lastActivityAt = Date.now();
+  const collectSteps = Boolean(state._collectSteps);
+
+  switch (ev.type) {
+    case "session": {
+      if (typeof ev.id === "string" && ev.id) {
+        state.sessionId = ev.id;
       }
+      break;
+    }
 
-      case "message_update": {
-        const ame = ev.assistantMessageEvent;
-        if (!ame || typeof ame !== "object") break;
-        if (ame.type === "thinking_delta" && typeof ame.delta === "string") {
-          livePhase = "thinking";
-          if (liveThinkingBuf.length < MAX_THINKING_CHARS) {
-            liveThinkingBuf += ame.delta;
-          }
-        } else if (ame.type === "text_delta" && typeof ame.delta === "string") {
-          livePhase = "responding";
-          if (liveTextBuf.length < MAX_THINKING_CHARS) {
-            liveTextBuf += ame.delta;
-          }
-        } else if (typeof ame.type === "string" && ame.type.includes("tool")) {
-          livePhase = "tool_call";
+    case "agent_start":
+    case "turn_start": {
+      state.phase = "thinking";
+      break;
+    }
+
+    case "message_start": {
+      const msg = ev.message;
+      if (msg && msg.role === "assistant") {
+        if (typeof msg.model === "string" && msg.model) state.model = msg.model;
+        if (typeof msg.provider === "string" && msg.provider) state.provider = msg.provider;
+        state.phase = "thinking";
+        if (collectSteps) {
+          state.liveThinkingBuf = "";
+          state.liveTextBuf = "";
         }
-        break;
       }
+      break;
+    }
 
-      case "message_end": {
-        const msg = ev.message;
-        if (msg?.role !== "assistant") break;
-        if (msg.model) model = msg.model;
-        if (msg.provider) provider = msg.provider;
-
-        liveThinkingBuf = "";
-        liveTextBuf = "";
-
-        if (Array.isArray(msg.content)) {
-          for (const block of msg.content) {
-            if (!block || typeof block !== "object") continue;
-            if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim()) {
-              steps.push({
-                kind: "thinking",
-                text: truncate(block.thinking.trim(), MAX_THINKING_CHARS),
-                durationMs: typeof block.duration === "number" ? Math.round(block.duration) : null,
-              });
-            } else if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
-              steps.push({
-                kind: "text",
-                text: block.text.trim(),
-              });
-            }
-          }
+    case "message_update": {
+      const ame = ev.assistantMessageEvent;
+      if (!ame || typeof ame !== "object") break;
+      const ameType = ame.type;
+      if (collectSteps && ameType === "thinking_delta" && typeof ame.delta === "string") {
+        state.phase = "thinking";
+        if (state.liveThinkingBuf.length < MAX_THINKING_CHARS) {
+          state.liveThinkingBuf += ame.delta;
         }
-        break;
+      } else if (collectSteps && ameType === "text_delta" && typeof ame.delta === "string") {
+        state.phase = "responding";
+        if (state.liveTextBuf.length < MAX_THINKING_CHARS) {
+          state.liveTextBuf += ame.delta;
+        }
+      } else if (typeof ameType === "string") {
+        if (ameType.includes("thinking")) state.phase = "thinking";
+        else if (ameType.includes("text")) state.phase = "responding";
+        else if (ameType.includes("tool")) state.phase = "tool_call";
       }
+      break;
+    }
 
-      case "tool_execution_start": {
-        const id = ev.toolCallId || `tool-${steps.length}`;
-        const name = ev.toolName || ev.name || ev.tool?.name || "unknown";
-        livePhase = `tool:${name}`;
+    case "tool_execution_start": {
+      const toolName = ev.toolName || ev.name || ev.tool?.name || "unknown";
+      state.phase = `tool:${toolName}`;
+      const summary = summarizeToolArgs(toolName, ev.args);
+      state.lastTool = summary ? `${toolName}: ${summary}` : toolName;
+      if (!state.toolsUsed.includes(toolName) && state.toolsUsed.length < 30) {
+        state.toolsUsed.push(toolName);
+      }
+      if (collectSteps) {
+        const id = ev.toolCallId || `tool-${state.steps.length}`;
         const toolStep = {
           kind: "tool",
           id,
-          name,
-          summary: summarizeToolArgs(name, ev.args),
+          name: toolName,
+          summary,
           argsPreview: safeJsonPreview(ev.args),
           resultText: "",
           isError: false,
           status: "running",
         };
-        toolById.set(id, toolStep);
-        steps.push(toolStep);
-        break;
+        state._toolById.set(id, toolStep);
+        state.steps.push(toolStep);
       }
-
-      case "tool_execution_end": {
-        const id = ev.toolCallId;
-        const existing = id ? toolById.get(id) : null;
-        const isError = Boolean(ev.isError || ev.result?.isError);
-        const resultText = extractResultText(ev.result);
-        if (existing) {
-          existing.resultText = resultText;
-          existing.isError = isError;
-          existing.status = isError ? "error" : "done";
-        } else {
-          steps.push({
-            kind: "tool",
-            id: id || `tool-${steps.length}`,
-            name: ev.toolName || "unknown",
-            summary: "",
-            argsPreview: "",
-            resultText,
-            isError,
-            status: isError ? "error" : "done",
-          });
-        }
-        break;
-      }
-
-      case "agent_end": {
-        livePhase = "done";
-        break;
-      }
-
-      default:
-        break;
+      break;
     }
+
+    case "tool_execution_end": {
+      if (!collectSteps) break;
+      const id = ev.toolCallId;
+      const existing = id ? state._toolById.get(id) : null;
+      const isError = Boolean(ev.isError || ev.result?.isError);
+      const resultText = extractResultText(ev.result);
+      if (existing) {
+        existing.resultText = resultText;
+        existing.isError = isError;
+        existing.status = isError ? "error" : "done";
+      } else {
+        state.steps.push({
+          kind: "tool",
+          id: id || `tool-${state.steps.length}`,
+          name: ev.toolName || "unknown",
+          summary: "",
+          argsPreview: "",
+          resultText,
+          isError,
+          status: isError ? "error" : "done",
+        });
+      }
+      break;
+    }
+
+    case "message_end":
+    case "turn_end": {
+      const msg = ev.message;
+      if (msg && msg.role === "assistant") {
+        if (typeof msg.model === "string" && msg.model) state.model = msg.model;
+        if (typeof msg.provider === "string" && msg.provider) state.provider = msg.provider;
+        if (typeof msg.stopReason === "string" && msg.stopReason) {
+          state.stopReason = msg.stopReason;
+        }
+        if (typeof msg.errorMessage === "string" && msg.errorMessage) {
+          state.errorMessage = msg.errorMessage;
+        }
+        const text = extractTextFromContent(msg.content);
+        if (text) {
+          state.lastAssistantText = text;
+        }
+        // Only record step items on message_end to avoid duplicating assistant text on turn_end.
+        if (collectSteps && ev.type === "message_end") {
+          state.liveThinkingBuf = "";
+          state.liveTextBuf = "";
+          if (Array.isArray(msg.content)) {
+            for (const block of msg.content) {
+              if (!block || typeof block !== "object") continue;
+              if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim()) {
+                state.steps.push({
+                  kind: "thinking",
+                  text: truncate(block.thinking.trim(), MAX_THINKING_CHARS),
+                  durationMs: typeof block.duration === "number" ? Math.round(block.duration) : null,
+                });
+              } else if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+                state.steps.push({
+                  kind: "text",
+                  text: block.text.trim(),
+                });
+              }
+            }
+          }
+        }
+      }
+      break;
+    }
+
+    case "agent_end": {
+      state.phase = "finishing";
+      state.agentEnded = true;
+      if (!state.lastAssistantText && Array.isArray(ev.messages)) {
+        for (let i = ev.messages.length - 1; i >= 0; i--) {
+          const msg = ev.messages[i];
+          if (msg && msg.role === "assistant") {
+            const text = extractTextFromContent(msg.content);
+            if (text) {
+              state.lastAssistantText = text;
+              break;
+            }
+            if (typeof msg.errorMessage === "string" && msg.errorMessage && !state.errorMessage) {
+              state.errorMessage = msg.errorMessage;
+            }
+          }
+        }
+      }
+      break;
+    }
+
+    default:
+      break;
   }
 
+  return state;
+}
+
+export function parseJobLog(logContent) {
+  const state = createParserState(null, { collectSteps: true });
+  const lines = (logContent || "").split(/\r?\n/);
+  for (const raw of lines) {
+    parseOmpJsonLine(raw, state);
+  }
   return {
-    steps,
-    model,
-    provider,
-    livePhase,
-    liveThinking: liveThinkingBuf.trim(),
-    liveText: liveTextBuf.trim(),
+    steps: state.steps,
+    model: state.model,
+    provider: state.provider,
+    livePhase: state.agentEnded ? "done" : state.phase,
+    liveThinking: state.liveThinkingBuf.trim(),
+    liveText: state.liveTextBuf.trim(),
   };
 }
 
@@ -205,8 +296,30 @@ function safeReadUtf8(filePath, maxBytes = 2 * 1024 * 1024) {
     const fd = fs.openSync(filePath, "r");
     try {
       const buf = Buffer.alloc(maxBytes);
-      fs.readSync(fd, buf, 0, maxBytes, start);
-      return buf.toString("utf8");
+      const bytesRead = fs.readSync(fd, buf, 0, maxBytes, start);
+      const text = buf.subarray(0, bytesRead).toString("utf8");
+      const nl = text.indexOf("\n");
+      return nl !== -1 ? text.slice(nl + 1) : text;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return "";
+  }
+}
+
+function readHeadUtf8(filePath, maxBytes) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return "";
+    const stat = fs.statSync(filePath);
+    if (stat.size <= maxBytes) {
+      return fs.readFileSync(filePath, "utf8");
+    }
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const buf = Buffer.alloc(maxBytes);
+      const bytesRead = fs.readSync(fd, buf, 0, maxBytes, 0);
+      return buf.subarray(0, bytesRead).toString("utf8");
     } finally {
       fs.closeSync(fd);
     }
@@ -291,7 +404,7 @@ export function buildSessionSummaries(jobs) {
   for (const [sid, s] of bySession.entries()) {
     const firstPrompt = firstPromptBySession.get(sid);
     if (firstPrompt?.promptPath) {
-      const prompt = safeReadUtf8(firstPrompt.promptPath, 4096).trim();
+      const prompt = readHeadUtf8(firstPrompt.promptPath, 4096).trim();
       if (prompt) s.preview = prompt.replace(/\s+/g, " ").slice(0, 80);
     }
   }
@@ -312,7 +425,7 @@ export function buildSessionDetail(sessionId, jobs) {
   const last = matched[matched.length - 1];
   const allChanged = new Set();
   const turns = matched.map((job, idx) => {
-    const prompt = safeReadUtf8(job.promptPath, 256 * 1024);
+    const prompt = readHeadUtf8(job.promptPath, 256 * 1024);
     const logContent = safeReadUtf8(job.logPath);
     const parsed = parseJobLog(logContent);
     for (const f of job.changedFiles || []) allChanged.add(f);

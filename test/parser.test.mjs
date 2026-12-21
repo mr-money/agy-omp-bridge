@@ -4,7 +4,10 @@ import {
   createParserState,
   parseOmpJsonLine,
   buildOmpArgs,
+  validateOptionalModel,
+  parseMaxTimeMs,
 } from "../src/omp-runner.mjs";
+import { parseJobLog } from "../src/log-parser.mjs";
 
 test("parseOmpJsonLine extracts session, metadata, and text without thinking leakage", () => {
   const state = createParserState();
@@ -162,4 +165,69 @@ test("buildOmpArgs never passes --model and enforces read-only vs execute flags"
     execArgs.slice(execArgs.indexOf("--tools"), execArgs.indexOf("--tools") + 2),
     ["--tools", "read,edit,write,bash,grep,glob"]
   );
+});
+
+test("buildOmpArgs forwards explicit model and validateOptionalModel checks format and allowlist", () => {
+  const prev = process.env.OMP_ALLOWED_MODELS;
+  try {
+    delete process.env.OMP_ALLOWED_MODELS;
+    assert.equal(validateOptionalModel(undefined), undefined);
+    assert.equal(validateOptionalModel("   "), undefined);
+    assert.equal(validateOptionalModel("deepseek/deepseek-chat"), "deepseek/deepseek-chat");
+
+    assert.throws(
+      () => validateOptionalModel("--inject"),
+      (err) => err?.code === "invalid_model"
+    );
+    assert.throws(
+      () => validateOptionalModel("bad model with spaces"),
+      (err) => err?.code === "invalid_model"
+    );
+
+    const argsWithModel = buildOmpArgs({
+      mode: "discuss",
+      effectiveCwd: "E:/repo",
+      sessionId: "abc-123",
+      isResume: false,
+      model: "deepseek/deepseek-chat",
+      promptPath: "C:/tmp/p.md",
+    });
+    assert.deepEqual(
+      argsWithModel.slice(argsWithModel.indexOf("--model"), argsWithModel.indexOf("--model") + 2),
+      ["--model", "deepseek/deepseek-chat"]
+    );
+
+    process.env.OMP_ALLOWED_MODELS = "deepseek/deepseek-chat, deepseek/deepseek-reasoner";
+    assert.equal(validateOptionalModel("DeepSeek/DeepSeek-Chat"), "DeepSeek/DeepSeek-Chat");
+    assert.throws(
+      () => validateOptionalModel("openai/gpt-5"),
+      (err) => err?.code === "model_not_allowed"
+    );
+  } finally {
+    if (prev === undefined) delete process.env.OMP_ALLOWED_MODELS;
+    else process.env.OMP_ALLOWED_MODELS = prev;
+  }
+});
+
+test("parseMaxTimeMs converts valid units and rejects zero durations", () => {
+  assert.equal(parseMaxTimeMs("30"), 30_000);
+  assert.equal(parseMaxTimeMs("5s"), 5_000);
+  assert.equal(parseMaxTimeMs("2m"), 120_000);
+  assert.equal(parseMaxTimeMs("1h"), 3_600_000);
+  assert.throws(() => parseMaxTimeMs("0"), /greater than zero/);
+  assert.throws(() => parseMaxTimeMs("0s"), /greater than zero/);
+});
+
+test("parseJobLog does not duplicate assistant text when turn_end mirrors message_end", () => {
+  const content = [{ type: "text", text: "Single answer." }];
+  const log = [
+    JSON.stringify({ type: "message_end", message: { role: "assistant", content } }),
+    JSON.stringify({ type: "turn_end", message: { role: "assistant", content } }),
+    JSON.stringify({ type: "agent_end" }),
+  ].join("\n");
+  const parsed = parseJobLog(log);
+  assert.equal(parsed.steps.length, 1);
+  assert.equal(parsed.steps[0].kind, "text");
+  assert.equal(parsed.steps[0].text, "Single answer.");
+  assert.equal(parsed.livePhase, "done");
 });

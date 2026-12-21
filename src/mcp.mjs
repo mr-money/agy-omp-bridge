@@ -1,3 +1,5 @@
+import { StringDecoder } from "node:string_decoder";
+
 const SERVER_INFO = {
   name: "agy-omp-bridge",
   version: "0.1.0",
@@ -19,6 +21,7 @@ export function createMcpServer({
   onShutdown = () => {},
 }) {
   let shuttingDown = false;
+  const inFlightRequests = new Map();
 
   const sendMessage = (msg) => {
     if (stdout.destroyed || stdout.writableEnded) return;
@@ -59,6 +62,15 @@ export function createMcpServer({
 
     // Notifications (no id) require no response.
     if (!hasId) {
+      if (method === "notifications/cancelled") {
+        const requestId = msg.params?.requestId;
+        if (requestId !== undefined && requestId !== null) {
+          const controller = inFlightRequests.get(requestId);
+          if (controller) {
+            controller.abort(msg.params?.reason || "Cancelled by client");
+          }
+        }
+      }
       return;
     }
 
@@ -97,13 +109,30 @@ export function createMcpServer({
             sendError(msg.id, -32602, "Missing tool name");
             return;
           }
-          const result = await callTool(toolName, toolArgs, {
-            onProgress:
-              progressToken !== undefined && progressToken !== null
-                ? (info) => sendProgress(progressToken, info)
-                : undefined,
-          });
-          sendResult(msg.id, result);
+          const controller = new AbortController();
+          inFlightRequests.set(msg.id, controller);
+          try {
+            const result = await callTool(toolName, toolArgs, {
+              signal: controller.signal,
+              onProgress:
+                progressToken !== undefined && progressToken !== null
+                  ? (info) => {
+                      if (!controller.signal.aborted) {
+                        sendProgress(progressToken, info);
+                      }
+                    }
+                  : undefined,
+            });
+            if (!controller.signal.aborted) {
+              sendResult(msg.id, result);
+            }
+          } catch (err) {
+            if (!controller.signal.aborted) {
+              throw err;
+            }
+          } finally {
+            inFlightRequests.delete(msg.id);
+          }
           break;
         }
 
@@ -118,49 +147,66 @@ export function createMcpServer({
   };
 
   let inBuf = "";
+  const inDecoder = new StringDecoder("utf8");
+  const processLine = (rawLine) => {
+    const line = rawLine.trim();
+    if (!line) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch (err) {
+      stderr.write(`[agy-omp-bridge] Invalid JSON input: ${err.message}\n`);
+      sendError(null, -32700, "Parse error");
+      return;
+    }
+    void handleMessage(parsed);
+  };
   const onData = (chunk) => {
-    inBuf += chunk.toString("utf8");
+    inBuf += typeof chunk === "string" ? chunk : inDecoder.write(chunk);
     let nl;
     while ((nl = inBuf.indexOf("\n")) !== -1) {
-      const line = inBuf.slice(0, nl).trim();
+      const line = inBuf.slice(0, nl);
       inBuf = inBuf.slice(nl + 1);
-      if (!line) continue;
-      let parsed;
-      try {
-        parsed = JSON.parse(line);
-      } catch (err) {
-        stderr.write(`[agy-omp-bridge] Invalid JSON input: ${err.message}\n`);
-        sendError(null, -32700, "Parse error");
-        continue;
-      }
-      void handleMessage(parsed);
+      processLine(line);
     }
+  };
+  const onEnd = () => {
+    inBuf += inDecoder.end();
+    if (inBuf.trim()) {
+      processLine(inBuf);
+      inBuf = "";
+    }
+    cleanup();
   };
 
   const cleanup = () => {
-    if (shuttingDown) return;
+    if (shuttingDown) return 0;
     shuttingDown = true;
     try {
-      onShutdown();
+      return onShutdown();
     } catch {
       // Ignore shutdown hook errors.
+      return 0;
     }
+  };
+
+  const handleSignal = () => {
+    const terminated = cleanup();
+    if (process.platform !== "win32" && typeof terminated === "number" && terminated > 0) {
+      setTimeout(() => process.exit(0), 650).unref();
+      return;
+    }
+    process.exit(0);
   };
 
   const start = () => {
     stdin.on("data", onData);
-    stdin.on("end", cleanup);
+    stdin.on("end", onEnd);
     stdin.on("close", cleanup);
     stdin.on("error", () => {});
     stdout.on("error", () => {});
-    process.on("SIGINT", () => {
-      cleanup();
-      process.exit(0);
-    });
-    process.on("SIGTERM", () => {
-      cleanup();
-      process.exit(0);
-    });
+    process.on("SIGINT", handleSignal);
+    process.on("SIGTERM", handleSignal);
   };
 
   return { start, handleMessage, cleanup };

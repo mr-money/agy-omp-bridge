@@ -6,6 +6,7 @@ import { ensureDirs, jobPaths } from "./store.mjs";
 
 const MAX_HASH_BYTES = 2 * 1024 * 1024;
 const MAX_DIFF_STAT_CHARS = 2000;
+const GIT_MAX_BUFFER = 16 * 1024 * 1024;
 
 export function resolveCwd(cwd) {
   if (typeof cwd !== "string" || !cwd.trim()) {
@@ -100,6 +101,7 @@ export function captureGitSnapshot(cwd) {
 
   const res = spawnSync("git", ["-C", gitRoot, "status", "--porcelain=v1", "-uall", "-z"], {
     encoding: "utf8",
+    maxBuffer: GIT_MAX_BUFFER,
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -181,6 +183,7 @@ export function computeIncrementalDiff(cwd, preSnapshot) {
       ["-C", gitRoot, "diff", "HEAD", "--stat", "--", ...trackedChanged],
       {
         encoding: "utf8",
+        maxBuffer: GIT_MAX_BUFFER,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
       }
@@ -193,6 +196,7 @@ export function computeIncrementalDiff(cwd, preSnapshot) {
         ["-C", gitRoot, "diff", "--stat", "--", ...trackedChanged],
         {
           encoding: "utf8",
+          maxBuffer: GIT_MAX_BUFFER,
           windowsHide: true,
           stdio: ["ignore", "pipe", "pipe"],
         }

@@ -45,6 +45,10 @@ export const TOOL_DEFINITIONS = [
           enum: THINKING_LEVELS,
           description: "Optional thinking level override. Omit to use omp default role setting.",
         },
+        model: {
+          type: "string",
+          description: "Optional model override (validated against format and OMP_ALLOWED_MODELS if configured). Omit to use omp default role.",
+        },
         wait_sec: {
           type: "number",
           minimum: 1,
@@ -98,6 +102,10 @@ export const TOOL_DEFINITIONS = [
           type: "string",
           enum: THINKING_LEVELS,
           description: "Optional thinking level override. Omit to use omp default role setting.",
+        },
+        model: {
+          type: "string",
+          description: "Optional model override (validated against format and OMP_ALLOWED_MODELS if configured). Omit to use omp default role.",
         },
         use_worktree: {
           type: "boolean",
@@ -228,45 +236,79 @@ function asTextResult(payload, isError = false) {
   };
 }
 
-export async function callTool(name, args = {}, { onProgress } = {}) {
+export async function callTool(name, args = {}, { onProgress, signal } = {}) {
   const input = args && typeof args === "object" ? args : {};
 
   try {
     switch (name) {
       case "omp_discuss": {
+        if (signal?.aborted) {
+          return asTextResult({ status: "cancelled", error: "Cancelled by client." }, false);
+        }
         const job = startOmpJob({
           mode: "discuss",
           cwd: input.cwd,
           message: input.message,
           sessionId: input.session_id,
           thinking: validateOptionalThinking(input.thinking),
+          model: input.model,
           useWorktree: false,
           maxTime: typeof input.max_time === "string" && input.max_time.trim() ? input.max_time.trim() : "10m",
           maxReplyChars: input.max_reply_chars,
         });
-        const result = await waitForJob(job.jobId, {
-          waitSec: input.wait_sec ?? 60,
-          onProgress,
-        });
-        return asTextResult(result, result.status === "error");
+        const onAbort = () => {
+          try {
+            cancelJob(job.jobId);
+          } catch {
+            // Best effort.
+          }
+        };
+        if (signal) signal.addEventListener("abort", onAbort, { once: true });
+        try {
+          const result = await waitForJob(job.jobId, {
+            waitSec: input.wait_sec ?? 60,
+            onProgress,
+            signal,
+          });
+          return asTextResult(result, result.status === "error");
+        } finally {
+          if (signal) signal.removeEventListener("abort", onAbort);
+        }
       }
 
       case "omp_execute": {
+        if (signal?.aborted) {
+          return asTextResult({ status: "cancelled", error: "Cancelled by client." }, false);
+        }
         const job = startOmpJob({
           mode: "execute",
           cwd: input.cwd,
           message: input.message,
           sessionId: input.session_id,
           thinking: validateOptionalThinking(input.thinking),
+          model: input.model,
           useWorktree: Boolean(input.use_worktree),
           maxTime: typeof input.max_time === "string" && input.max_time.trim() ? input.max_time.trim() : "10m",
           maxReplyChars: input.max_reply_chars,
         });
-        const result = await waitForJob(job.jobId, {
-          waitSec: input.wait_sec ?? 60,
-          onProgress,
-        });
-        return asTextResult(result, result.status === "error");
+        const onAbort = () => {
+          try {
+            cancelJob(job.jobId);
+          } catch {
+            // Best effort.
+          }
+        };
+        if (signal) signal.addEventListener("abort", onAbort, { once: true });
+        try {
+          const result = await waitForJob(job.jobId, {
+            waitSec: input.wait_sec ?? 60,
+            onProgress,
+            signal,
+          });
+          return asTextResult(result, result.status === "error");
+        } finally {
+          if (signal) signal.removeEventListener("abort", onAbort);
+        }
       }
 
       case "omp_wait": {
@@ -276,6 +318,7 @@ export async function callTool(name, args = {}, { onProgress } = {}) {
         const result = await waitForJob(input.job_id.trim(), {
           waitSec: input.wait_sec ?? 60,
           onProgress,
+          signal,
         });
         return asTextResult(result, result.status === "error");
       }

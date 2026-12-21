@@ -66,3 +66,94 @@ test("MCP server handles initialize, tools/list, ping, and unknown methods", asy
   const errRes = messages.find((m) => m.id === 4);
   assert.equal(errRes.error.code, -32601);
 });
+
+test("MCP server aborts in-flight tools/call on notifications/cancelled and suppresses response", async () => {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const messages = collectResponses(stdout);
+
+  let aborted = false;
+  let progressSent = 0;
+  let resolveHang;
+  const mockCallTool = async (_name, _args, { signal, onProgress }) => {
+    signal.addEventListener("abort", () => {
+      aborted = true;
+      resolveHang?.();
+    }, { once: true });
+    await new Promise((resolve) => {
+      resolveHang = resolve;
+    });
+    onProgress?.({ progress: 1, message: "should be suppressed" });
+    progressSent += 1;
+    return { content: [{ type: "text", text: "late" }], isError: false };
+  };
+
+  const server = createMcpServer({
+    tools: TOOL_DEFINITIONS,
+    callTool: mockCallTool,
+    stdin,
+    stdout,
+    stderr,
+  });
+  server.start();
+
+  stdin.write(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 42,
+      method: "tools/call",
+      params: { name: "omp_discuss", arguments: {}, _meta: { progressToken: "tok-1" } },
+    }) + "\n"
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  stdin.write(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      method: "notifications/cancelled",
+      params: { requestId: 42, reason: "user cancelled" },
+    }) + "\n"
+  );
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.equal(aborted, true);
+  assert.equal(progressSent, 1);
+  assert.equal(messages.length, 0);
+});
+
+test("MCP server decodes multi-byte UTF-8 Chinese characters split across stdin chunks", async () => {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const messages = collectResponses(stdout);
+
+  let receivedMessage = null;
+  const server = createMcpServer({
+    tools: TOOL_DEFINITIONS,
+    callTool: async (_name, args) => {
+      receivedMessage = args.message;
+      return { content: [{ type: "text", text: "ok" }], isError: false };
+    },
+    stdin,
+    stdout,
+    stderr,
+  });
+  server.start();
+
+  const payload = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 7,
+    method: "tools/call",
+    params: { name: "omp_discuss", arguments: { message: "你好世界中文分片" } },
+  }) + "\n";
+  const buf = Buffer.from(payload, "utf8");
+  const splitIdx = buf.indexOf(Buffer.from("你", "utf8")) + 1;
+  stdin.write(buf.subarray(0, splitIdx));
+  await new Promise((r) => setTimeout(r, 15));
+  stdin.write(buf.subarray(splitIdx));
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.equal(receivedMessage, "你好世界中文分片");
+  assert.equal(receivedMessage.includes("\uFFFD"), false);
+  assert.equal(messages.find((m) => m.id === 7)?.result?.content?.[0]?.text, "ok");
+});

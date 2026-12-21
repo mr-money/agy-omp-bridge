@@ -2,7 +2,7 @@
 
 零运行时依赖的 Node.js MCP 服务，用于在 **Antigravity**（如 Neon + Helium 的 Orchestrator 模式）与本地 **`omp` CLI 的 `default` 角色**之间建立桥梁，支持多轮方案讨论与任务委派执行。
 
-本服务**从不写死模型名**（调用时不会传 `--model`），因此会自动跟随你在 `omp` 中配置的 `default` 角色模型。
+本服务**默认不写死模型名**（省略 `model` 时不传 `--model`），自动跟随你在 `omp` 中配置的 `default` 角色模型；也支持按任务显式传入 `model`（经格式校验及可选的 `OMP_ALLOWED_MODELS` 白名单校验）。
 
 ## 架构分工
 
@@ -97,7 +97,7 @@ node ./bin/agy-omp-bridge.mjs --ui --port 4317
 | `omp_discuss` | 是 | 启动或继续一轮只读对话（仅挂载 `read,grep,glob,find`），用于代码勘察、方案讨论与第二意见，绝不改文件或执行 shell 命令。 |
 | `omp_execute` | 否 | 启动或继续一轮施工任务（挂载 `read,edit,write,bash,grep,glob` 与 `--auto-approve`），内置安全护栏、工作区互斥锁与增量 diff 归因，支持 `use_worktree: true`。 |
 | `omp_wait` | 是 | 等待处于 `running` 状态的任务（单次最长 `1–90s`），返回最终结果或实时 `phase` / `last_tool` 心跳；若请求携带 `progressToken`，每 `15s` 发送一次 `notifications/progress`。 |
-| `omp_cancel` | 否 | 终止运行中的任务及其整棵子进程树（Windows 下使用 `taskkill /PID <pid> /T /F`），并将对应会话标记为 `interrupted`。 |
+| `omp_cancel` | 否 | 终止运行中的任务及其整棵子进程树（Windows 下使用 `taskkill /PID <pid> /T /F`，非 Windows 下使用 `detached: true` + `process.kill(-pid)`），并将对应会话标记为 `interrupted`。 |
 | `omp_sessions` | 是 | 列出最近与运行中的任务及 `session_id`（用户也可以直接在终端执行 `omp -r <session_id>` 接管查看）。 |
 
 ### 关键参数
@@ -106,8 +106,9 @@ node ./bin/agy-omp-bridge.mjs --ui --port 4317
 - `message`：发送给 `omp` 的提示词；内部通过临时 UTF-8 文件 `@prompt.md` 传入，避免 Windows 命令行引号与多行中文转义问题。
 - `session_id`：传入同模式的历史 `session_id` 续聊（`omp_discuss` → `omp_discuss`，`omp_execute` → `omp_execute` 审查返工）；跨模式切换会被拦截并返回 `session_mode_mismatch`。
 - `thinking`：可选思考档位覆盖（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`auto`）；省略时自动沿用 `omp` 的 `default` 角色设置。
+- `model`：可选模型覆盖（如 `"deepseek/deepseek-chat"`）；省略时不传 `--model`，自动跟随 `omp` `default` 角色。支持通过 `OMP_ALLOWED_MODELS` 配置逗号分隔的白名单。
 - `wait_sec`：同步等待多少秒后返回 `status: "running"`（范围 `1–90`，默认 `60`）。
-- `max_time`：传给 `omp --max-time` 的硬超时上限（默认 `"10m"`，支持 digits + 可选 `s`/`m`/`h` 后缀；`omp_discuss` 与 `omp_execute` 均支持）。
+- `max_time`：传给 `omp --max-time` 的超时上限（默认 `"10m"`，支持正整数 + 可选 `s`/`m`/`h` 后缀；bridge 侧额外叠加宽限时间做硬超时强杀兜底）。
 - `max_reply_chars`：限制返回给调用方的回复长度（范围 `200–12000`，默认 `4000`），完整输出保留在日志文件中。
 - `use_worktree`：仅 `omp_execute` 使用；设为 `true` 时会在 `<OMP_BRIDGE_HOME>/worktrees/<job_id>` 下创建独立 detached git worktree（保留子目录）执行；同会话续聊自动复用原 worktree，完成后可按返回的 `worktree_path` 执行 `git worktree remove <path>` 清理。
 
@@ -115,14 +116,20 @@ node ./bin/agy-omp-bridge.mjs --ui --port 4317
 
 - `OMP_BIN`：自定义 `omp` 可执行文件路径（默认从 `PATH` 查找，Windows 下优先选择 `.exe` 并回退到 `~/.bun/bin/omp.exe`）。
 - `OMP_BRIDGE_HOME`：自定义状态、日志与 worktree 存放目录（默认 `~/.omp/mcp-bridge`）。
+- `OMP_ALLOWED_MODELS`：可选的逗号分隔模型白名单（不区分大小写），配置后仅允许白名单内的 `model` 覆盖。
+- `OMP_BRIDGE_TIMEOUT_GRACE_MS`：bridge 侧硬超时宽限毫秒数（默认 `15000`，叠加在 `max_time` 之后触发强杀兜底）。
+- `OMP_BRIDGE_MAX_LOG_BYTES`：单任务日志文件体积上限字节数（默认 `20971520` 即 20MB，超出后停止落盘并写入截断提示，不影响内存 JSON 解析）。
+- `OMP_BRIDGE_MAX_JOBS`：历史任务保留数量上限（默认 `200`，设 `0` 关闭数量限制）。
+- `OMP_BRIDGE_RETENTION_DAYS`：历史任务及过期孤儿 worktree 保留天数（默认 `14`，设 `0` 关闭天数限制）。
+- `OMP_BRIDGE_AUTO_CLEANUP`：设为 `0` 可关闭启动时及任务结束后的定期自动清理。
 
 ## 安全与设计要点
 
-- **不绑定特定模型**：从不传 `--model`；通过 `--offline` 将辅助服务限制在当前激活的默认 provider 内。
+- **默认跟随 `default` 角色，支持白名单覆盖**：省略 `model` 时不传 `--model`；传入时先做格式与 `OMP_ALLOWED_MODELS` 白名单校验。通过 `--offline` 将辅助服务限制在当前激活的 provider 内。
 - **不泄漏 thinking 块**：解析 `omp --mode json` 事件流时，仅提取助手消息中 `type: "text"` 的正文返回给上层；任务仍在运行时仅返回 `phase`、`last_tool` 与活动时间，不再透传原始 JSON 日志尾部（避免 `thinking_delta` 泄漏）。
 - **增量 diff 归因**：`omp_execute` 启动前会记录当前脏文件/未跟踪文件快照（`status` + `size`/`sha1`），结束后仅在 `changed_files` 中汇报本轮新增、修改或删除的文件。
-- **单飞互斥锁**：禁止对同一 `session_id` 并发发送请求（`session_busy`），也禁止在同一仓库并发原地执行多个 `omp_execute`（`workspace_busy`）。
-- **进程树清理**：取消任务或 MCP 服务退出时清理整棵子进程树，避免 Windows 下残留僵尸子进程。
+- **单飞互斥锁**：禁止对同一 `session_id` 并发发送请求（`session_busy`），也禁止在同一仓库并发原地执行多个 `omp_execute`（`workspace_busy`）。锁检查仅解析包含 `"running"` 状态的文件，避免全量反序列化历史任务。
+- **硬超时兜底、UTF-8 解码与进程树清理**：stdout/stderr/stdin 使用 `StringDecoder("utf8")` 防止中文分片乱码；日志文件带 `error` 监听和体积上限；支持 MCP `notifications/cancelled` 取消在途请求；取消、硬超时或 MCP 退出时清理整棵子进程树（Windows 下 `taskkill /T /F`，非 Windows 下 `detached: true` + `process.kill(-pid)`）。
 
 ## 运行测试
 

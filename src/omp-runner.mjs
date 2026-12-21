@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import {
   ensureDirs,
   jobPaths,
@@ -11,6 +12,7 @@ import {
   findActiveJobForSession,
   findActiveExecuteJobForCwd,
   findLastJobForSession,
+  cleanupOldJobs,
 } from "./store.mjs";
 import {
   resolveCwd,
@@ -20,7 +22,9 @@ import {
   createWorktree,
   removeWorktree,
 } from "./workspace.mjs";
-import { summarizeToolArgs } from "./log-parser.mjs";
+import { createParserState, parseOmpJsonLine } from "./log-parser.mjs";
+
+export { createParserState, parseOmpJsonLine };
 
 export const DISCUSS_SYSTEM_PROMPT = [
   "You are in read-only discussion and code reconnaissance mode.",
@@ -46,8 +50,33 @@ export const EXECUTE_SYSTEM_PROMPT = [
 const DEFAULT_MAX_REPLY_CHARS = 4000;
 const PROGRESS_INTERVAL_MS = 15_000;
 const DISK_POLL_INTERVAL_MS = 1_000;
+const DEFAULT_TIMEOUT_GRACE_MS = 15_000;
+const DEFAULT_MAX_LOG_BYTES = 20 * 1024 * 1024;
+const CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const MAX_SET_TIMEOUT_MS = 2_147_483_647;
 const SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{3,127}$/;
-const MAX_TIME_RE = /^\d+[smh]?$/;
+const MAX_TIME_RE = /^(\d+)([smh]?)$/;
+const MODEL_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,127}$/;
+
+let lastCleanupMs = 0;
+let cleanupTimer = null;
+
+export function scheduleCleanup({ delayMs = 0 } = {}) {
+  if (process.env.OMP_BRIDGE_AUTO_CLEANUP === "0") return;
+  const now = Date.now();
+  if (cleanupTimer || now - lastCleanupMs < CLEANUP_INTERVAL_MS) return;
+  lastCleanupMs = now;
+  const run = () => {
+    cleanupTimer = null;
+    try {
+      cleanupOldJobs({ isManagedRunning, removeWorktreeFn: removeWorktree });
+    } catch {
+      // Best-effort background cleanup.
+    }
+  };
+  cleanupTimer = delayMs > 0 ? setTimeout(run, delayMs) : setImmediate(run);
+  cleanupTimer.unref?.();
+}
 
 function validateSessionId(sessionId) {
   const trimmed = sessionId.trim();
@@ -65,10 +94,79 @@ function validateMaxTime(maxTime) {
     throw new Error(`Invalid max_time: ${String(maxTime)}. Expected e.g. "600", "10m", "1h".`);
   }
   const trimmed = maxTime.trim();
-  if (!MAX_TIME_RE.test(trimmed)) {
+  const match = MAX_TIME_RE.exec(trimmed);
+  if (!match) {
     throw new Error(`Invalid max_time: ${trimmed}. Expected digits with optional s/m/h suffix.`);
   }
+  if (Number(match[1]) <= 0) {
+    throw new Error(`Invalid max_time: ${trimmed}. Duration must be greater than zero.`);
+  }
   return trimmed;
+}
+
+export function parseMaxTimeMs(maxTime) {
+  const validated = validateMaxTime(maxTime);
+  const match = MAX_TIME_RE.exec(validated);
+  const value = Number(match[1]);
+  const unit = match[2] || "s";
+  const mult = unit === "h" ? 3_600_000 : unit === "m" ? 60_000 : 1_000;
+  return value * mult;
+}
+
+function getTimeoutGraceMs() {
+  const raw = process.env.OMP_BRIDGE_TIMEOUT_GRACE_MS;
+  if (raw === undefined || raw === null || raw === "") return DEFAULT_TIMEOUT_GRACE_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_TIMEOUT_GRACE_MS;
+  return Math.floor(n);
+}
+
+function getMaxLogBytes() {
+  const raw = process.env.OMP_BRIDGE_MAX_LOG_BYTES;
+  if (raw === undefined || raw === null || raw === "") return DEFAULT_MAX_LOG_BYTES;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_MAX_LOG_BYTES;
+  return Math.floor(n);
+}
+
+export function validateOptionalModel(model) {
+  if (model === undefined || model === null) return undefined;
+  if (typeof model !== "string") {
+    const err = new Error(`Invalid model: ${String(model)}. Expected a non-empty string.`);
+    err.code = "invalid_model";
+    throw err;
+  }
+  const trimmed = model.trim();
+  if (!trimmed) return undefined;
+  if (!MODEL_ID_RE.test(trimmed)) {
+    const err = new Error(
+      `Invalid model: ${trimmed}. Must match ${MODEL_ID_RE} (no leading dash or whitespace).`
+    );
+    err.code = "invalid_model";
+    throw err;
+  }
+  const allowRaw = process.env.OMP_ALLOWED_MODELS;
+  if (allowRaw && allowRaw.trim()) {
+    const allowed = allowRaw
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (allowed.length > 0 && !allowed.includes(trimmed.toLowerCase())) {
+      const err = new Error(
+        `Model "${trimmed}" is not allowed by OMP_ALLOWED_MODELS (${allowed.join(", ")}).`
+      );
+      err.code = "model_not_allowed";
+      throw err;
+    }
+  }
+  return trimmed;
+}
+
+function resolveSpawnSpec(ompBin, args) {
+  if (/\.(?:mjs|cjs|js)$/i.test(ompBin)) {
+    return { command: process.execPath, args: [ompBin, ...args] };
+  }
+  return { command: ompBin, args };
 }
 
 const activeJobs = new Map();
@@ -115,129 +213,21 @@ export function resolveOmpBin() {
   return cachedOmpBin;
 }
 
-function extractTextFromContent(content) {
-  if (!Array.isArray(content)) return "";
-  const parts = [];
-  for (const block of content) {
-    if (block && block.type === "text" && typeof block.text === "string") {
-      parts.push(block.text);
-    }
-  }
-  return parts.join("\n").trim();
-}
-
-export function createParserState(initialSessionId = null) {
-  return {
-    sessionId: initialSessionId,
-    model: null,
-    provider: null,
-    phase: "starting",
-    lastActivityAt: Date.now(),
-    toolsUsed: [],
-    lastTool: null,
-    lastAssistantText: "",
-    stopReason: null,
-    errorMessage: null,
-  };
-}
-
-export function parseOmpJsonLine(line, state = createParserState()) {
-  const trimmed = (line || "").trim();
-  if (!trimmed || trimmed[0] !== "{") return state;
-
-  let ev;
+function signalUnixProcess(pid, signal) {
   try {
-    ev = JSON.parse(trimmed);
-  } catch {
-    return state;
+    process.kill(-pid, signal);
+    return true;
+  } catch (err) {
+    if (err?.code === "ESRCH") {
+      try {
+        process.kill(pid, signal);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
-  if (!ev || typeof ev !== "object" || !ev.type) return state;
-
-  state.lastActivityAt = Date.now();
-
-  switch (ev.type) {
-    case "session": {
-      if (typeof ev.id === "string" && ev.id) {
-        state.sessionId = ev.id;
-      }
-      break;
-    }
-    case "agent_start":
-    case "turn_start": {
-      state.phase = "thinking";
-      break;
-    }
-    case "message_start": {
-      const msg = ev.message;
-      if (msg && msg.role === "assistant") {
-        if (typeof msg.model === "string" && msg.model) state.model = msg.model;
-        if (typeof msg.provider === "string" && msg.provider) state.provider = msg.provider;
-        state.phase = "thinking";
-      }
-      break;
-    }
-    case "message_update": {
-      const ameType = ev.assistantMessageEvent?.type;
-      if (typeof ameType === "string") {
-        if (ameType.includes("thinking")) state.phase = "thinking";
-        else if (ameType.includes("text")) state.phase = "responding";
-        else if (ameType.includes("tool")) state.phase = "tool_call";
-      }
-      break;
-    }
-    case "tool_execution_start": {
-      const toolName = ev.toolName || ev.name || ev.tool?.name || "unknown";
-      state.phase = `tool:${toolName}`;
-      const summary = summarizeToolArgs(toolName, ev.args);
-      state.lastTool = summary ? `${toolName}: ${summary}` : toolName;
-      if (!state.toolsUsed.includes(toolName) && state.toolsUsed.length < 30) {
-        state.toolsUsed.push(toolName);
-      }
-      break;
-    }
-    case "message_end":
-    case "turn_end": {
-      const msg = ev.message;
-      if (msg && msg.role === "assistant") {
-        if (typeof msg.model === "string" && msg.model) state.model = msg.model;
-        if (typeof msg.provider === "string" && msg.provider) state.provider = msg.provider;
-        if (typeof msg.stopReason === "string" && msg.stopReason) {
-          state.stopReason = msg.stopReason;
-        }
-        if (typeof msg.errorMessage === "string" && msg.errorMessage) {
-          state.errorMessage = msg.errorMessage;
-        }
-        const text = extractTextFromContent(msg.content);
-        if (text) {
-          state.lastAssistantText = text;
-        }
-      }
-      break;
-    }
-    case "agent_end": {
-      state.phase = "finishing";
-      if (!state.lastAssistantText && Array.isArray(ev.messages)) {
-        for (let i = ev.messages.length - 1; i >= 0; i--) {
-          const msg = ev.messages[i];
-          if (msg && msg.role === "assistant") {
-            const text = extractTextFromContent(msg.content);
-            if (text) {
-              state.lastAssistantText = text;
-              break;
-            }
-            if (typeof msg.errorMessage === "string" && msg.errorMessage && !state.errorMessage) {
-              state.errorMessage = msg.errorMessage;
-            }
-          }
-        }
-      }
-      break;
-    }
-    default:
-      break;
-  }
-
-  return state;
 }
 
 export function killProcessTree(pid) {
@@ -253,17 +243,9 @@ export function killProcessTree(pid) {
     }
     return;
   }
-  try {
-    process.kill(pid, "SIGTERM");
-  } catch {
-    return;
-  }
+  if (!signalUnixProcess(pid, "SIGTERM")) return;
   setTimeout(() => {
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // Already exited.
-    }
+    signalUnixProcess(pid, "SIGKILL");
   }, 500).unref();
 }
 
@@ -273,10 +255,11 @@ export function buildOmpArgs({
   sessionId,
   isResume,
   thinking,
+  model,
   maxTime,
   promptPath,
 }) {
-  // Never pass --model so omp always uses the user's configured default role.
+  // Omit --model by default so omp uses the user's configured default role.
   const args = [
     "-p",
     "--cwd",
@@ -293,6 +276,10 @@ export function buildOmpArgs({
     "--max-time",
     maxTime || "10m",
   ];
+
+  if (model) {
+    args.push("--model", model);
+  }
 
   if (isResume) {
     args.push("-r", sessionId);
@@ -386,6 +373,9 @@ function formatFinalResponse(job) {
       res.diff_note = "Target cwd is not a git repository; incremental diff attribution is unavailable.";
     }
   }
+  if (job.logTruncated) {
+    res.log_truncated = true;
+  }
   if (job.error) {
     res.error = job.error;
   }
@@ -401,6 +391,7 @@ export function startOmpJob({
   message,
   sessionId,
   thinking,
+  model,
   useWorktree = false,
   maxTime = "10m",
   maxReplyChars = DEFAULT_MAX_REPLY_CHARS,
@@ -415,6 +406,7 @@ export function startOmpJob({
   const resolvedCwd = resolveCwd(cwd);
   const baseGitRoot = getGitRoot(resolvedCwd);
   const validatedMaxTime = validateMaxTime(maxTime);
+  const validatedModel = validateOptionalModel(model);
   const isResume = Boolean(sessionId && String(sessionId).trim());
   const normalizedSessionId = isResume
     ? validateSessionId(String(sessionId))
@@ -461,7 +453,7 @@ export function startOmpJob({
       }
       effectiveCwd = priorCwd;
       worktreePath = priorJobForSession.worktreePath || getGitRoot(effectiveCwd);
-      gitRoot = getGitRoot(effectiveCwd);
+      gitRoot = priorJobForSession.gitRoot || baseGitRoot;
       effectiveUseWorktree = true;
       reusedWorktree = true;
     } else if (useWorktree) {
@@ -517,6 +509,7 @@ export function startOmpJob({
     sessionId: normalizedSessionId,
     isResume,
     thinking,
+    model: validatedModel,
     maxTime: validatedMaxTime,
     promptPath: paths.prompt,
   });
@@ -524,17 +517,28 @@ export function startOmpJob({
   const startedAt = new Date().toISOString();
   const startedMs = Date.now();
   const state = createParserState(normalizedSessionId);
+  const maxLogBytes = getMaxLogBytes();
+  let logBytesWritten = 0;
+  let logTruncated = false;
+  let logStreamErrored = false;
   const logStream = fs.createWriteStream(paths.log, { flags: "a", encoding: "utf8" });
+  logStream.on("error", () => {
+    logStreamErrored = true;
+  });
 
+  const spawnSpec = resolveSpawnSpec(ompBin, args);
   let child;
   try {
-    child = spawn(ompBin, args, {
+    child = spawn(spawnSpec.command, spawnSpec.args, {
       cwd: effectiveCwd,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
+      detached: process.platform !== "win32",
     });
   } catch (err) {
-    logStream.end();
+    if (!logStream.destroyed && !logStream.writableEnded) {
+      logStream.end();
+    }
     if (createdWorktree) {
       removeWorktree(baseGitRoot, worktreePath);
     }
@@ -554,7 +558,7 @@ export function startOmpJob({
     status: "running",
     phase: "starting",
     pid: child.pid || null,
-    model: null,
+    model: validatedModel || null,
     provider: null,
     toolsUsed: [],
     lastTool: null,
@@ -571,6 +575,7 @@ export function startOmpJob({
     error: null,
     interrupted: false,
     sessionInterruptedHint: null,
+    logTruncated: false,
     logPath: paths.log,
     promptPath: paths.prompt,
   };
@@ -579,6 +584,8 @@ export function startOmpJob({
   const stderrChunks = [];
   let stderrBytes = 0;
   let stdoutLineBuf = "";
+  const stdoutDecoder = new StringDecoder("utf8");
+  const stderrDecoder = new StringDecoder("utf8");
   let settled = false;
   let lastPersistMs = Date.now();
 
@@ -588,9 +595,60 @@ export function startOmpJob({
     state,
     logStream,
     cancelled: false,
+    timedOut: false,
+    hardTimeoutTimer: null,
     promise: null,
   };
   activeJobs.set(jobId, record);
+
+  const hardTimeoutMs = Math.min(
+    MAX_SET_TIMEOUT_MS,
+    parseMaxTimeMs(validatedMaxTime) + getTimeoutGraceMs()
+  );
+  record.hardTimeoutTimer = setTimeout(() => {
+    if (settled || record.cancelled) return;
+    record.timedOut = true;
+    job.interrupted = true;
+    job.error = `Timed out after ${validatedMaxTime} (bridge hard timeout fallback).`;
+    killProcessTree(child.pid);
+  }, hardTimeoutMs);
+  record.hardTimeoutTimer.unref?.();
+
+  const writeLogChunk = (chunk) => {
+    if (logStreamErrored || logTruncated || logStream.destroyed || logStream.writableEnded) {
+      return;
+    }
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+    const remaining = maxLogBytes - logBytesWritten;
+    if (remaining <= 0) {
+      logTruncated = true;
+      job.logTruncated = true;
+      try {
+        logStream.write(
+          `\n[agy-omp-bridge] Log truncated after reaching ${maxLogBytes} bytes limit.\n`
+        );
+      } catch {
+        logStreamErrored = true;
+      }
+      return;
+    }
+    try {
+      if (buf.length <= remaining) {
+        logStream.write(buf);
+        logBytesWritten += buf.length;
+      } else {
+        logStream.write(buf.subarray(0, remaining));
+        logBytesWritten = maxLogBytes;
+        logTruncated = true;
+        job.logTruncated = true;
+        logStream.write(
+          `\n[agy-omp-bridge] Log truncated after reaching ${maxLogBytes} bytes limit.\n`
+        );
+      }
+    } catch {
+      logStreamErrored = true;
+    }
+  };
 
   const persistProgress = () => {
     const now = Date.now();
@@ -611,8 +669,8 @@ export function startOmpJob({
   };
 
   child.stdout.on("data", (chunk) => {
-    logStream.write(chunk);
-    stdoutLineBuf += chunk.toString("utf8");
+    writeLogChunk(chunk);
+    stdoutLineBuf += typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
     let nl;
     while ((nl = stdoutLineBuf.indexOf("\n")) !== -1) {
       const line = stdoutLineBuf.slice(0, nl);
@@ -623,12 +681,14 @@ export function startOmpJob({
   });
 
   child.stderr.on("data", (chunk) => {
-    logStream.write(chunk);
+    writeLogChunk(chunk);
     state.lastActivityAt = Date.now();
     if (stderrBytes < 4000) {
-      const text = chunk.toString("utf8");
-      stderrChunks.push(text);
-      stderrBytes += text.length;
+      const text = typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
+      if (text) {
+        stderrChunks.push(text);
+        stderrBytes += text.length;
+      }
     }
     persistProgress();
   });
@@ -638,12 +698,31 @@ export function startOmpJob({
       if (settled) return;
       settled = true;
 
-      if (stdoutLineBuf.trim()) {
-        parseOmpJsonLine(stdoutLineBuf, state);
-        stdoutLineBuf = "";
+      if (record.hardTimeoutTimer) {
+        clearTimeout(record.hardTimeoutTimer);
+        record.hardTimeoutTimer = null;
       }
 
-      logStream.end();
+      stdoutLineBuf += stdoutDecoder.end();
+      if (stdoutLineBuf.trim()) {
+        for (const remLine of stdoutLineBuf.split("\n")) {
+          if (remLine.trim()) parseOmpJsonLine(remLine, state);
+        }
+        stdoutLineBuf = "";
+      }
+      const tailErr = stderrDecoder.end();
+      if (tailErr && stderrBytes < 4000) {
+        stderrChunks.push(tailErr);
+        stderrBytes += tailErr.length;
+      }
+
+      try {
+        if (!logStream.destroyed && !logStream.writableEnded) {
+          logStream.end();
+        }
+      } catch {
+        // Ignore close errors.
+      }
       activeJobs.delete(jobId);
 
       const endMs = Date.now();
@@ -657,6 +736,7 @@ export function startOmpJob({
       job.endedAt = new Date(endMs).toISOString();
       job.lastActivityAt = new Date(state.lastActivityAt).toISOString();
       job.elapsedSec = Math.max(0, Math.round((endMs - startedMs) / 1000));
+      job.logTruncated = logTruncated;
 
       const replyCap =
         Number.isFinite(maxReplyChars) && maxReplyChars > 0
@@ -671,6 +751,16 @@ export function startOmpJob({
         job.phase = "cancelled";
         job.interrupted = true;
         job.error = job.error || "Cancelled by caller.";
+      } else if (record.timedOut) {
+        job.status = "error";
+        job.phase = "timeout";
+        job.interrupted = true;
+        job.error =
+          job.error || `Timed out after ${validatedMaxTime} (bridge hard timeout fallback).`;
+        if (priorInterrupted) {
+          job.sessionInterruptedHint =
+            "Previous turn on this session was cancelled/interrupted. If resuming fails, start a new session with a concise recap (or recover interactively with `omp --restore`).";
+        }
       } else if (spawnErr) {
         job.status = "error";
         job.phase = "error";
@@ -711,6 +801,8 @@ export function startOmpJob({
         // Ignore save error on shutdown.
       }
       resolve(job);
+
+      scheduleCleanup({ delayMs: 0 });
     };
 
     child.on("error", (err) => finalize(null, err));
@@ -720,17 +812,32 @@ export function startOmpJob({
   return job;
 }
 
-export async function waitForJob(jobId, { waitSec = 60, onProgress } = {}) {
+export async function waitForJob(jobId, { waitSec = 60, onProgress, signal } = {}) {
   const clampedWaitSec = Number.isFinite(waitSec)
     ? Math.max(1, Math.min(90, Math.floor(waitSec)))
     : 60;
   const deadlineMs = Date.now() + clampedWaitSec * 1000;
+
+  if (signal?.aborted) {
+    const activeNow = activeJobs.get(jobId);
+    if (activeNow) {
+      return formatRunningResponse(activeNow.job, activeNow.state);
+    }
+    const jobNow = loadJob(jobId, isManagedRunning);
+    if (!jobNow) {
+      throw new Error(`Unknown job_id: ${jobId}`);
+    }
+    return jobNow.status === "running"
+      ? formatRunningResponse(jobNow, null)
+      : formatFinalResponse(jobNow);
+  }
 
   const active = activeJobs.get(jobId);
   if (active) {
     let progressTimer = null;
     if (typeof onProgress === "function") {
       progressTimer = setInterval(() => {
+        if (signal?.aborted) return;
         const startedMs = Date.parse(active.job.startedAt);
         const now = Date.now();
         onProgress({
@@ -742,13 +849,23 @@ export async function waitForJob(jobId, { waitSec = 60, onProgress } = {}) {
     }
 
     let timeoutTimer = null;
+    let onAbort = null;
     try {
-      const result = await Promise.race([
+      const racers = [
         active.promise.then((job) => ({ finished: true, job })),
         new Promise((resolve) => {
           timeoutTimer = setTimeout(() => resolve({ finished: false }), clampedWaitSec * 1000);
         }),
-      ]);
+      ];
+      if (signal) {
+        racers.push(
+          new Promise((resolve) => {
+            onAbort = () => resolve({ finished: false, aborted: true });
+            signal.addEventListener("abort", onAbort, { once: true });
+          })
+        );
+      }
+      const result = await Promise.race(racers);
       if (result.finished) {
         return formatFinalResponse(result.job);
       }
@@ -756,6 +873,7 @@ export async function waitForJob(jobId, { waitSec = 60, onProgress } = {}) {
     } finally {
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (progressTimer) clearInterval(progressTimer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
     }
   }
 
@@ -768,8 +886,21 @@ export async function waitForJob(jobId, { waitSec = 60, onProgress } = {}) {
   }
 
   let lastProgressMs = Date.now();
-  while (Date.now() < deadlineMs) {
-    await new Promise((r) => setTimeout(r, DISK_POLL_INTERVAL_MS));
+  while (Date.now() < deadlineMs && !signal?.aborted) {
+    await new Promise((resolve) => {
+      const sleepTimer = setTimeout(() => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, DISK_POLL_INTERVAL_MS);
+      const onAbort = () => {
+        clearTimeout(sleepTimer);
+        resolve();
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+    if (signal?.aborted) break;
     job = loadJob(jobId, isManagedRunning);
     if (!job) {
       throw new Error(`Job disappeared: ${jobId}`);
@@ -795,6 +926,10 @@ export function cancelJob(jobId) {
   const active = activeJobs.get(jobId);
   if (active) {
     active.cancelled = true;
+    if (active.hardTimeoutTimer) {
+      clearTimeout(active.hardTimeoutTimer);
+      active.hardTimeoutTimer = null;
+    }
     active.job.error = "Cancelled by caller.";
     active.job.status = "cancelled";
     active.job.phase = "cancelled";
@@ -845,8 +980,13 @@ export function cancelJob(jobId) {
 }
 
 export function shutdownAllJobs() {
+  let terminated = 0;
   for (const [, record] of activeJobs.entries()) {
     record.cancelled = true;
+    if (record.hardTimeoutTimer) {
+      clearTimeout(record.hardTimeoutTimer);
+      record.hardTimeoutTimer = null;
+    }
     record.job.status = "cancelled";
     record.job.phase = "cancelled";
     record.job.interrupted = true;
@@ -858,5 +998,7 @@ export function shutdownAllJobs() {
       // Best effort on shutdown.
     }
     killProcessTree(record.child.pid);
+    terminated += 1;
   }
+  return terminated;
 }

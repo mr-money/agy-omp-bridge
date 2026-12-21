@@ -233,3 +233,52 @@ test("buildSessionSummaries deduplicates changedFiles and keeps first-turn previ
     assert.equal(summary.preview, "Initial turn prompt");
   });
 });
+
+test("buildSessionSummaries reads prompt head instead of tail when prompt exceeds 4KB", async () => {
+  await withTempBridgeHome(async () => {
+    const p = jobPaths("job_long_prompt");
+    fs.mkdirSync(path.dirname(p.prompt), { recursive: true });
+    fs.writeFileSync(
+      p.prompt,
+      `HEAD_START_MARKER ${"a".repeat(5000)} TAIL_END_MARKER`,
+      "utf8"
+    );
+    const [summary] = buildSessionSummaries([
+      {
+        jobId: "job_long_prompt",
+        sessionId: "sess-long-prompt",
+        mode: "discuss",
+        cwd: path.resolve(os.tmpdir()),
+        status: "done",
+        phase: "done",
+        startedAt: "2026-12-19T05:00:00.000Z",
+        endedAt: "2026-12-19T05:00:05.000Z",
+        elapsedSec: 5,
+        promptPath: p.prompt,
+      },
+    ]);
+    assert.ok(summary.preview.startsWith("HEAD_START_MARKER"));
+    assert.equal(summary.preview.includes("TAIL_END_MARKER"), false);
+  });
+});
+
+test("startUiServer falls back safely on invalid port", async () => {
+  const logStream = new PassThrough();
+  let logged = "";
+  logStream.on("data", (c) => { logged += c.toString("utf8"); });
+
+  const server = startUiServer({
+    port: 70000,
+    host: "127.0.0.1",
+    logStream,
+    ignorePortInUse: true,
+    unref: true,
+  });
+
+  await new Promise((r) => setTimeout(r, 80));
+  try {
+    assert.match(logged, /Invalid Web UI port/);
+  } finally {
+    server.close();
+  }
+});
