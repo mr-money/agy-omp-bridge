@@ -48,6 +48,9 @@ export const EXECUTE_SYSTEM_PROMPT = [
 ].join("\n");
 
 const DEFAULT_MAX_REPLY_CHARS = 4000;
+const DEFAULT_MAX_TIME = "3h";
+const DEFAULT_WAIT_SEC = 90;
+const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
 const PROGRESS_INTERVAL_MS = 15_000;
 const DISK_POLL_INTERVAL_MS = 1_000;
 const DEFAULT_TIMEOUT_GRACE_MS = 15_000;
@@ -88,10 +91,27 @@ function validateSessionId(sessionId) {
   return trimmed;
 }
 
+function getDefaultMaxTime() {
+  const raw = process.env.OMP_BRIDGE_DEFAULT_MAX_TIME;
+  if (raw === undefined || raw === null || raw === "") return DEFAULT_MAX_TIME;
+  const trimmed = raw.trim();
+  const match = MAX_TIME_RE.exec(trimmed);
+  if (!match || Number(match[1]) <= 0) return DEFAULT_MAX_TIME;
+  return trimmed;
+}
+
+function getIdleTimeoutMs() {
+  const raw = process.env.OMP_BRIDGE_IDLE_TIMEOUT_MS;
+  if (raw === undefined || raw === null || raw === "") return DEFAULT_IDLE_TIMEOUT_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_IDLE_TIMEOUT_MS;
+  return Math.floor(n);
+}
+
 function validateMaxTime(maxTime) {
-  if (maxTime === undefined || maxTime === null || maxTime === "") return "10m";
+  if (maxTime === undefined || maxTime === null || maxTime === "") return getDefaultMaxTime();
   if (typeof maxTime !== "string") {
-    throw new Error(`Invalid max_time: ${String(maxTime)}. Expected e.g. "600", "10m", "1h".`);
+    throw new Error(`Invalid max_time: ${String(maxTime)}. Expected e.g. "600", "30m", "3h".`);
   }
   const trimmed = maxTime.trim();
   const match = MAX_TIME_RE.exec(trimmed);
@@ -274,7 +294,7 @@ export function buildOmpArgs({
     "--no-title",
     "--offline",
     "--max-time",
-    maxTime || "10m",
+    maxTime || getDefaultMaxTime(),
   ];
 
   if (model) {
@@ -393,7 +413,7 @@ export function startOmpJob({
   thinking,
   model,
   useWorktree = false,
-  maxTime = "10m",
+  maxTime,
   maxReplyChars = DEFAULT_MAX_REPLY_CHARS,
 }) {
   if (mode !== "discuss" && mode !== "execute") {
@@ -597,6 +617,7 @@ export function startOmpJob({
     cancelled: false,
     timedOut: false,
     hardTimeoutTimer: null,
+    idleTimer: null,
     promise: null,
   };
   activeJobs.set(jobId, record);
@@ -613,6 +634,21 @@ export function startOmpJob({
     killProcessTree(child.pid);
   }, hardTimeoutMs);
   record.hardTimeoutTimer.unref?.();
+
+  const idleTimeoutMs = getIdleTimeoutMs();
+  if (idleTimeoutMs > 0) {
+    const checkIntervalMs = Math.min(15_000, Math.max(1_000, Math.floor(idleTimeoutMs / 4)));
+    record.idleTimer = setInterval(() => {
+      if (settled || record.cancelled || record.timedOut) return;
+      if (Date.now() - state.lastActivityAt >= idleTimeoutMs) {
+        record.timedOut = true;
+        job.interrupted = true;
+        job.error = `Idle timeout after ${Math.round(idleTimeoutMs / 1000)}s with no output from omp.`;
+        killProcessTree(child.pid);
+      }
+    }, checkIntervalMs);
+    record.idleTimer.unref?.();
+  }
 
   const writeLogChunk = (chunk) => {
     if (logStreamErrored || logTruncated || logStream.destroyed || logStream.writableEnded) {
@@ -701,6 +737,10 @@ export function startOmpJob({
       if (record.hardTimeoutTimer) {
         clearTimeout(record.hardTimeoutTimer);
         record.hardTimeoutTimer = null;
+      }
+      if (record.idleTimer) {
+        clearInterval(record.idleTimer);
+        record.idleTimer = null;
       }
 
       stdoutLineBuf += stdoutDecoder.end();
@@ -812,10 +852,10 @@ export function startOmpJob({
   return job;
 }
 
-export async function waitForJob(jobId, { waitSec = 60, onProgress, signal } = {}) {
+export async function waitForJob(jobId, { waitSec = DEFAULT_WAIT_SEC, onProgress, signal } = {}) {
   const clampedWaitSec = Number.isFinite(waitSec)
     ? Math.max(1, Math.min(90, Math.floor(waitSec)))
-    : 60;
+    : DEFAULT_WAIT_SEC;
   const deadlineMs = Date.now() + clampedWaitSec * 1000;
 
   if (signal?.aborted) {

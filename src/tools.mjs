@@ -22,7 +22,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "omp_discuss",
     description:
-      "Start or continue a read-only discussion / code reconnaissance turn with the local omp CLI default role. Physically restricted to read-only built-in tools (read, grep, glob, find) with --no-tools/--no-skills. Never edits files or runs shell commands. Waits up to wait_sec (default 60s) and returns status=running with job_id, phase, and last_tool if still thinking.",
+      "Start or continue a read-only discussion / code reconnaissance turn with the local omp CLI default role. Physically restricted to read-only built-in tools (read, grep, glob, find) with --no-tools/--no-skills. Never edits files or runs shell commands. Waits up to wait_sec (default 90s) and returns status=running with job_id, phase, and last_tool if still thinking.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -53,13 +53,12 @@ export const TOOL_DEFINITIONS = [
           type: "number",
           minimum: 1,
           maximum: 90,
-          default: 60,
-          description: "Max seconds to wait before returning status=running (1-90, default 60).",
+          default: 90,
+          description: "Max seconds to wait before returning status=running (1-90, default 90).",
         },
         max_time: {
           type: "string",
-          default: "10m",
-          description: "Hard wall-clock limit passed to omp --max-time (default 10m).",
+          description: "Optional wall-clock limit passed to omp --max-time. Omit by default so long-thinking models use the server default (3h, or OMP_BRIDGE_DEFAULT_MAX_TIME); never pass 5m/10m unless the user asks.",
         },
         max_reply_chars: {
           type: "number",
@@ -116,13 +115,12 @@ export const TOOL_DEFINITIONS = [
           type: "number",
           minimum: 1,
           maximum: 90,
-          default: 60,
-          description: "Max seconds to wait before returning status=running (1-90, default 60).",
+          default: 90,
+          description: "Max seconds to wait before returning status=running (1-90, default 90).",
         },
         max_time: {
           type: "string",
-          default: "10m",
-          description: "Hard wall-clock limit passed to omp --max-time (default 10m).",
+          description: "Optional wall-clock limit passed to omp --max-time. Omit by default so long-thinking models use the server default (3h, or OMP_BRIDGE_DEFAULT_MAX_TIME); never pass 5m/10m unless the user asks.",
         },
         max_reply_chars: {
           type: "number",
@@ -157,8 +155,8 @@ export const TOOL_DEFINITIONS = [
           type: "number",
           minimum: 1,
           maximum: 90,
-          default: 60,
-          description: "Max seconds to wait (1-90, default 60).",
+          default: 90,
+          description: "Max seconds to wait (1-90, default 90).",
         },
       },
     },
@@ -253,7 +251,7 @@ export async function callTool(name, args = {}, { onProgress, signal } = {}) {
           thinking: validateOptionalThinking(input.thinking),
           model: input.model,
           useWorktree: false,
-          maxTime: typeof input.max_time === "string" && input.max_time.trim() ? input.max_time.trim() : "10m",
+          maxTime: typeof input.max_time === "string" && input.max_time.trim() ? input.max_time.trim() : undefined,
           maxReplyChars: input.max_reply_chars,
         });
         const onAbort = () => {
@@ -266,7 +264,7 @@ export async function callTool(name, args = {}, { onProgress, signal } = {}) {
         if (signal) signal.addEventListener("abort", onAbort, { once: true });
         try {
           const result = await waitForJob(job.jobId, {
-            waitSec: input.wait_sec ?? 60,
+            waitSec: input.wait_sec ?? 90,
             onProgress,
             signal,
           });
@@ -288,7 +286,7 @@ export async function callTool(name, args = {}, { onProgress, signal } = {}) {
           thinking: validateOptionalThinking(input.thinking),
           model: input.model,
           useWorktree: Boolean(input.use_worktree),
-          maxTime: typeof input.max_time === "string" && input.max_time.trim() ? input.max_time.trim() : "10m",
+          maxTime: typeof input.max_time === "string" && input.max_time.trim() ? input.max_time.trim() : undefined,
           maxReplyChars: input.max_reply_chars,
         });
         const onAbort = () => {
@@ -301,7 +299,7 @@ export async function callTool(name, args = {}, { onProgress, signal } = {}) {
         if (signal) signal.addEventListener("abort", onAbort, { once: true });
         try {
           const result = await waitForJob(job.jobId, {
-            waitSec: input.wait_sec ?? 60,
+            waitSec: input.wait_sec ?? 90,
             onProgress,
             signal,
           });
@@ -316,7 +314,7 @@ export async function callTool(name, args = {}, { onProgress, signal } = {}) {
           throw new Error("job_id is required.");
         }
         const result = await waitForJob(input.job_id.trim(), {
-          waitSec: input.wait_sec ?? 60,
+          waitSec: input.wait_sec ?? 90,
           onProgress,
           signal,
         });

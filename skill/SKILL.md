@@ -32,8 +32,9 @@ Use the `agy-omp-bridge` MCP tools to pair Antigravity **Orchestrator** (**Neon*
 
 ## 3. Long-Running & Waiting Rules
 
-- Both `omp_discuss` and `omp_execute` wait up to `wait_sec` (default `60s`, max `90s`) and return `status: "running"` with `job_id`, `phase`, `last_tool`, and `last_activity_sec_ago` when the worker is still thinking/running.
-- If `status === "running"`, check `last_activity_sec_ago`: while the worker shows active progress (`last_activity_sec_ago < 120` with advancing `phase`/`last_tool`), you may call `omp_wait(job_id, wait_sec=60)` up to **4 times**. If stalled (`last_activity_sec_ago >= 120`) or still running after 4 waits, stop polling and report `job_id`, `session_id`, `elapsed_sec`, `phase`, `last_tool`, and `log_path` to the user (or use `omp_cancel(job_id)` if clearly stuck).
+- **Omit `max_time` by default** (server defaults to `3h` with a `5m` idle watchdog for long-thinking models such as `thinking: max`). Never pass `5m` or `10m` unless the user explicitly asks.
+- Both `omp_discuss` and `omp_execute` wait up to `wait_sec` (default `90s`, max `90s`) and return `status: "running"` with `job_id`, `phase`, `last_tool`, and `last_activity_sec_ago` when the worker is still thinking/running.
+- If `status === "running"`, check `last_activity_sec_ago`: while the worker shows active progress (`last_activity_sec_ago < 180` with advancing `thinking`/`phase`/`last_tool`), keep calling `omp_wait(job_id, wait_sec=90)` until completion (do not stop early after a few waits). If stalled (`last_activity_sec_ago >= 180`) or clearly stuck in a tool loop, stop polling and report `job_id`, `session_id`, `elapsed_sec`, `phase`, `last_tool`, and `log_path` to the user (or use `omp_cancel(job_id)`).
 - If a prior turn on a session was cancelled/interrupted and resuming fails, start a new session with a short recap (or tell the user they can recover with `omp --restore`).
 
 ## 4. Concurrency & Safety Rules

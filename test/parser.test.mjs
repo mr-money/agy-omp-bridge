@@ -123,7 +123,7 @@ test("buildOmpArgs never passes --model and enforces read-only vs execute flags"
   assert.equal(discussArgs.includes("--no-pty"), false);
   assert.deepEqual(
     discussArgs.slice(discussArgs.indexOf("--max-time"), discussArgs.indexOf("--max-time") + 2),
-    ["--max-time", "10m"]
+    ["--max-time", "3h"]
   );
   assert.equal(discussArgs.includes("--auto-approve"), false);
   assert.deepEqual(
@@ -216,6 +216,17 @@ test("parseMaxTimeMs converts valid units and rejects zero durations", () => {
   assert.equal(parseMaxTimeMs("1h"), 3_600_000);
   assert.throws(() => parseMaxTimeMs("0"), /greater than zero/);
   assert.throws(() => parseMaxTimeMs("0s"), /greater than zero/);
+
+  const prev = process.env.OMP_BRIDGE_DEFAULT_MAX_TIME;
+  try {
+    delete process.env.OMP_BRIDGE_DEFAULT_MAX_TIME;
+    assert.equal(parseMaxTimeMs(undefined), 3 * 3_600_000);
+    process.env.OMP_BRIDGE_DEFAULT_MAX_TIME = "45m";
+    assert.equal(parseMaxTimeMs(undefined), 45 * 60_000);
+  } finally {
+    if (prev === undefined) delete process.env.OMP_BRIDGE_DEFAULT_MAX_TIME;
+    else process.env.OMP_BRIDGE_DEFAULT_MAX_TIME = prev;
+  }
 });
 
 test("parseJobLog does not duplicate assistant text when turn_end mirrors message_end", () => {

@@ -69,7 +69,7 @@ Windows 下建议在 `args` 中使用正斜杠路径（例如 `"E:/www/agy-omp-b
 ### 实用技巧
 
 - **随时亲自接管**：每次返回都会带 `session_id`，可在终端直接执行 `omp -r <session_id>` 进入该会话查看完整过程或继续对话。
-- **遇到长思考**：`omp_discuss` / `omp_execute` 默认等待 `60s`，超时会返回 `status: "running"` 与 `job_id`、`phase`、`last_tool`、`last_activity_sec_ago`（不再返回原始日志尾部，防止 `thinking_delta` 泄漏）；可用 `omp_wait` 续等或用 `omp_cancel` 终止。
+- **遇到长思考**：`omp_discuss` / `omp_execute` 默认等待 `90s`（总超时默认 `3h`，另带 `5m` 静默无输出卡死兜底），超时会返回 `status: "running"` 与 `job_id`、`phase`、`last_tool`、`last_activity_sec_ago`（不再返回原始日志尾部，防止 `thinking_delta` 泄漏）；只要仍在活跃输出，可用 `omp_wait(wait_sec=90)` 持续接力等待，或用 `omp_cancel` 终止。
 - **换模型零配置**：修改 `omp` 的 `default` 角色模型后，无需改配置或重启 MCP，下一轮调用直接生效。
 - **避免抢改同目录**：`omp_execute` 未启用 `use_worktree: true` 时，请等该任务结束后再修改同一仓库文件。
 
@@ -107,8 +107,8 @@ node ./bin/agy-omp-bridge.mjs --ui --port 4317
 - `session_id`：传入同模式的历史 `session_id` 续聊（`omp_discuss` → `omp_discuss`，`omp_execute` → `omp_execute` 审查返工）；跨模式切换会被拦截并返回 `session_mode_mismatch`。
 - `thinking`：可选思考档位覆盖（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`auto`）；省略时自动沿用 `omp` 的 `default` 角色设置。
 - `model`：可选模型覆盖（如 `"deepseek/deepseek-chat"`）；省略时不传 `--model`，自动跟随 `omp` `default` 角色。支持通过 `OMP_ALLOWED_MODELS` 配置逗号分隔的白名单。
-- `wait_sec`：同步等待多少秒后返回 `status: "running"`（范围 `1–90`，默认 `60`）。
-- `max_time`：传给 `omp --max-time` 的超时上限（默认 `"10m"`，支持正整数 + 可选 `s`/`m`/`h` 后缀；bridge 侧额外叠加宽限时间做硬超时强杀兜底）。
+- `wait_sec`：同步等待多少秒后返回 `status: "running"`（范围 `1–90`，默认 `90`）。
+- `max_time`：传给 `omp --max-time` 的总超时上限（默认 `"3h"`，可通过 `OMP_BRIDGE_DEFAULT_MAX_TIME` 覆盖；支持正整数 + 可选 `s`/`m`/`h` 后缀；bridge 侧额外叠加宽限时间做硬超时强杀兜底，且另设 `OMP_BRIDGE_IDLE_TIMEOUT_MS` 静默防卡死）。
 - `max_reply_chars`：限制返回给调用方的回复长度（范围 `200–12000`，默认 `4000`），完整输出保留在日志文件中。
 - `use_worktree`：仅 `omp_execute` 使用；设为 `true` 时会在 `<OMP_BRIDGE_HOME>/worktrees/<job_id>` 下创建独立 detached git worktree（保留子目录）执行；同会话续聊自动复用原 worktree，完成后可按返回的 `worktree_path` 执行 `git worktree remove <path>` 清理。
 
@@ -117,6 +117,8 @@ node ./bin/agy-omp-bridge.mjs --ui --port 4317
 - `OMP_BIN`：自定义 `omp` 可执行文件路径（默认从 `PATH` 查找，Windows 下优先选择 `.exe` 并回退到 `~/.bun/bin/omp.exe`）。
 - `OMP_BRIDGE_HOME`：自定义状态、日志与 worktree 存放目录（默认 `~/.omp/mcp-bridge`）。
 - `OMP_ALLOWED_MODELS`：可选的逗号分隔模型白名单（不区分大小写），配置后仅允许白名单内的 `model` 覆盖。
+- `OMP_BRIDGE_DEFAULT_MAX_TIME`：默认总超时上限（默认 `"3h"`，当调用方省略 `max_time` 时生效）。
+- `OMP_BRIDGE_IDLE_TIMEOUT_MS`：静默无输出超时兜底毫秒数（默认 `300000` 即 5 分钟；只要持续收到 `thinking_delta` 或工具事件不会触发，设 `0` 可关闭）。
 - `OMP_BRIDGE_TIMEOUT_GRACE_MS`：bridge 侧硬超时宽限毫秒数（默认 `15000`，叠加在 `max_time` 之后触发强杀兜底）。
 - `OMP_BRIDGE_MAX_LOG_BYTES`：单任务日志文件体积上限字节数（默认 `20971520` 即 20MB，超出后停止落盘并写入截断提示，不影响内存 JSON 解析）。
 - `OMP_BRIDGE_MAX_JOBS`：历史任务保留数量上限（默认 `200`，设 `0` 关闭数量限制）。
